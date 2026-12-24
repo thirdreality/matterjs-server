@@ -11,13 +11,19 @@ Custom clusters are used by device manufacturers to expose proprietary functiona
 
 | Cluster                             | ID         | Vendor                     | Description                                |
 |-------------------------------------|------------|----------------------------|--------------------------------------------|
-| `AqaraAmbientSensingConfigurationCluster` | 0x115ffc0a | Aqara (0x115f/4447)  | FP400 install settings, detection zones    |
-| `AqaraRadarSensingUnionCluster`     | 0x115ffc0b | Aqara (0x115f/4447)        | FP400 zone endpoints, human count, motion events |
-| `AqaraOccupantLocationCluster`      | 0x115ffc0c | Aqara (0x115f/4447)        | FP400 activity state, target positions     |
+| `AqaraAmbientSensingConfigurationCluster` | 0x115ffc0a | Aqara (0x115f/4447) | Occupancy Sensor leader: installation, zones, AI and fall configuration |
+| `AqaraAmbientSensingUnionCluster`   | 0x115ffc0b | Aqara (0x115f/4447) | Leader aggregate and per-zone child sensing (count, motion, deltas) |
+| `AqaraOccupantLocationCluster`      | 0x115ffc0c | Aqara (0x115f/4447) | Leader target locations; child endpoints report zone-scoped state |
+| `AqaraLightingCluster`              | 0x115ffc0f | Aqara (0x115f/4447) | Lighting effects, brightness limits, music sync, LED grid and installation configuration |
 | `EveCluster`                        | 0x130afc01 | Eve (0x130a/4874)          | Energy monitoring, weather, motion sensors |
 | `InovelliCluster`                   | 0x122ffc31 | Inovelli (0x122f/4961)     | LED indicator controls                     |
 | `NeoCluster`                        | 0x125dfc11 | Neo (0x125d/4991)          | Power metering                             |
-| `HeimanCluster`                     | 0x120bfc01 | Heiman (0x120b/4619)       | Sensor states, alarms                      |
+| `HeimanCluster`                     | 0x120bfc01 | Heiman (0x120b/4619)       | Legacy cluster: sensor states, alarms, siren |
+| `HeimanTemperatureHumidityCluster`  | 0x120bfe90 | Heiman (0x120b/4619)       | Offsets, dew point, heat index, VPD, thresholds |
+| `HeimanSmokeCoCluster`              | 0x120bfe91 | Heiman (0x120b/4619)       | Smoke sensor raw value and particle type   |
+| `HeimanVisualIndicatorCluster`      | 0x120bfe92 | Heiman (0x120b/4619)       | Indicator light switch and brightness      |
+| `HeimanSoundCluster`                | 0x120bfe93 | Heiman (0x120b/4619)       | Volume, siren and mute                     |
+| `HeimanSystemSettingsCluster`       | 0x120bfeff | Heiman (0x120b/4619)       | Do Not Disturb, diagnostics, child device joining |
 | `IkeaValveCalibrationCluster`       | 0x117cfc01 | IKEA (0x117c/4476)         | Thermostat valve calibration               |
 | `ThirdRealityMeteringCluster`       | 0x130dfc02 | ThirdReality (0x130d/4877) | Power metering                             |
 | `WagoCluster`                       | 0x1534fc00 | WAGO (0x1534/5428)         | Relay switch input configuration           |
@@ -26,10 +32,16 @@ Custom clusters are used by device manufacturers to expose proprietary functiona
 | `YeelightCubeControlCluster`        | 0x1312fc02 | Yeelight (0x1312/4882)     | Cube Lite display direction                |
 | `YeelightEnhancedColorEffectConfigV2Cluster` | 0x1312fc05 | Yeelight (0x1312/4882) | Cube Lite effects, drawings, playlist, GIF upload |
 | `YeelightOverTheAirCluster`         | 0x1312fc11 | Yeelight (0x1312/4882)     | Cube Lite firmware update state            |
+| `ZimiSenoaCluster`                  | 0x1522fc00 | Zimi (0x1522/5410)         | Smarter Switch and Power Point button colors, brightness and proximity |
+| `ZimiSwitchCluster`                 | 0x1522fc01 | Zimi (0x1522/5410)         | Per-output child lock, auto-off and button colors |
 | `DraftElectricalMeasurementCluster` | 0x00000b04 | Various                    | Draft Matter 1.0 electrical measurement    |
 
-The FP400 answers reads, writes and commands on its clusters with `UnsupportedAttribute` unless the controller's fabric
-uses a vendor id the device trusts (the test vendor id 0xfff1 works, 0x134b does not).
+`effectData` on `AqaraLightingCluster` is an octet string. Its byte layout is
+[aqara-lighting-effect-data.md](docs/aqara-lighting-effect-data.md).
+
+FP400 firmware before 1.2.0.6 answers reads, writes and commands on its clusters with `UnsupportedAttribute` unless the
+controller's fabric uses a vendor id the device trusts (the test vendor id 0xfff1 works, 0x134b does not). Firmware
+1.2.0.6, planned for release by the end of November 2026, removes this restriction.
 
 ## Adding a New Custom Cluster
 
@@ -112,6 +124,11 @@ More advanced modifier or own datatype definitions can be added on request. Cont
 
 Some vendors do not define an entirely new cluster but instead add manufacturer-specific attributes to a standard Matter cluster, using vendor-prefixed attribute IDs (vendor ID in the upper 16 bits of the attribute ID).
 
+| Extended cluster | Attribute IDs              | Vendor                 | Description                                              |
+|------------------|----------------------------|------------------------|----------------------------------------------------------|
+| Thermostat       | 0x13490002–0x13490013      | Apple (0x1349/4937)    | Apple Home Adaptive Temperature state and options        |
+| Window Covering  | 0x15340001–0x15340005      | WAGO (0x1534/5428)     | Travel times, slat rotation time, manual mode and blind type of the WAGO Home Blind Control |
+
 Such extensions are defined in `src/extensions/` using the `clusterExtension()` helper, which adds the attributes to the standard cluster in the matter.js model. One file per extended cluster, named after that cluster, holds the attributes of all vendors, so that colliding attribute IDs or names are visible in one place:
 
 ```typescript
@@ -132,6 +149,33 @@ clusterExtension(WindowCovering.id, [
 Conformance is not declared: extension attributes are always optional (`O`).
 
 Prefix attribute names with the vendor name to avoid collisions with standard attributes. New cluster files must be imported from `src/extensions/index.ts`.
+
+### Apple Adaptive Temperature (Thermostat)
+
+Apple has not published these attributes. The definitions follow a community write-up, and the parts below were
+confirmed against a tested thermostat driven live from Apple Home. Attributes still named or described as
+unconfirmed in `src/extensions/thermostat.ts` are best guesses.
+
+| Apple Home setting                            | Attribute                                      | Observed values                                                                                                  |
+|-----------------------------------------------|------------------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| Adaptive Temperature on/off                   | `AppleAdaptiveTemperatureEnabled` (0x13490002) | `true` while on                                                                                                  |
+| "Change thermostat mode"                      | `AppleAllowSystemModeChange` (0x13490012)      | `true` while on                                                                                                  |
+| "Arrival prediction"                          | `AppleArrivalPredictionDisabled` (0x13490013)  | `true` while **off** (inverted)                                                                                  |
+| Sleep mode                                    | `ApplePresetParticipationList` (0x13490010)    | `enabled` field of the Sleep preset's entry                                                                      |
+| Extended away                                 | `ApplePresetParticipationList` (0x13490010)    | `enabled` field of the Vacation preset's entry                                                                   |
+| Extended away: heat only / cool only          | `ApplePresetParticipationList` (0x13490010)    | `systemMode` field of the Vacation preset's entry: `1` automatic, `4` heat only, `3` cool only, as in SystemMode |
+| Manual hold (setpoint, preset or mode change) | `AppleManualHoldState` (0x1349000C)            | `2` while TemperatureSetpointHold is on, else `null`                                                             |
+| Home / Away / Extended away temperatures      | standard `Presets` (0x0050)                    | not an Apple attribute                                                                                           |
+| "When" (presence in a room)                   | none                                           | kept by the Apple home hub, not written to the device                                                            |
+
+`AppleLastPresetChangeReason` (0x1349000F) is not an Apple Home setting: it is the nullable reason code of the last
+preset change, and the next Apple event 0x13490000, which reports a preset change, carries the same value in field 0.
+Values `1`, `3` and `5` were observed; their meanings are unconfirmed.
+
+Turning Adaptive Temperature off also sets `AppleScheduledPresetHandle` (0x13490009) and
+`AppleScheduledPresetHoldExpiry` (0x1349000B) to `null`. Turning it back on cancels a manual hold. The expiry of a
+timed manual hold is in the standard `SetpointHoldExpiryTimestamp` (0x0052), not in `AppleManualHoldState`; it
+stays `null` during an indefinite hold.
 
 ## Registration
 

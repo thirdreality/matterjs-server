@@ -69,8 +69,15 @@ class StreamAttempt {
     /** The server answered the start with an error, so no session exists to stop. */
     startRefused = false;
     releasable = new Array<CameraStreamRef>();
-    /** Found before `camera_start_stream` was sent; the key names no session until then. */
+    /**
+     * Candidates not sent yet. They wait until `camera_start_stream` is sent, since the key names no session
+     * before that. They also wait while an earlier send is unanswered, so candidates the browser reports one
+     * by one go out in few commands.
+     */
     readonly localCandidates = new Array<WebRtcIceCandidate>();
+    sendingCandidates = false;
+    /** The camera's candidates received before its answer was applied. */
+    readonly remoteCandidates = new Array<WebRtcIceCandidate>();
     stopSignalling: (() => void) | null = null;
     starting: Promise<unknown> | null = null;
     /** Resolves once the streams known at teardown are ended and released. */
@@ -336,17 +343,15 @@ export class WebRtcStreamView extends LitElement {
             }
 
             pc.onicecandidate = ev => {
+                // The null event ends gathering for all m-lines and carries no m-line to send. The empty
+                // candidate before it ends one m-line and is sent: §11.5.6.6 names ending gathering as a use.
                 if (ev.candidate === null) return;
-                const candidate: WebRtcIceCandidate = {
+                attempt.localCandidates.push({
                     candidate: ev.candidate.candidate,
                     sdpMid: ev.candidate.sdpMid,
                     sdpMLineIndex: ev.candidate.sdpMLineIndex,
-                };
-                if (attempt.starting === null) {
-                    attempt.localCandidates.push(candidate);
-                    return;
-                }
-                this._sendLocalIceCandidates(attempt, [candidate]);
+                });
+                this._sendLocalIceCandidates(attempt);
             };
             pc.onconnectionstatechange = () => {
                 console.log("[webrtc-stream-view] connectionState ->", pc.connectionState);
@@ -380,9 +385,7 @@ export class WebRtcStreamView extends LitElement {
                 client_session_key: attempt.key,
             });
             attempt.starting = starting;
-            if (attempt.localCandidates.length > 0) {
-                this._sendLocalIceCandidates(attempt, attempt.localCandidates.splice(0));
-            }
+            this._sendLocalIceCandidates(attempt);
             const result = await starting;
             attempt.session = { id: result.webrtc_session_id, result };
             attempt.releasable = streamsToRelease(result);
@@ -574,7 +577,7 @@ export class WebRtcStreamView extends LitElement {
             case "answer":
                 return this._handleAnswer(attempt, event.data);
             case "ice_candidates":
-                return this._handleRemoteIceCandidates(attempt.pc, event.data);
+                return this._handleRemoteIceCandidates(attempt, event.data);
             case "offer":
                 return this._handleOffer(attempt, event.webrtc_session_id, event.data);
         }
@@ -587,6 +590,8 @@ export class WebRtcStreamView extends LitElement {
         } catch (err) {
             return this._fail(attempt, "applying the answer failed", err);
         }
+        if (this._attempt !== attempt) return;
+        await this._addRemoteIceCandidates(attempt.pc, attempt.remoteCandidates.splice(0));
         if (this._attempt === attempt) this._fireStateChange("streaming", null);
     }
 
@@ -631,10 +636,19 @@ export class WebRtcStreamView extends LitElement {
     }
 
     private async _handleRemoteIceCandidates(
-        pc: RTCPeerConnection,
+        attempt: StreamAttempt,
         data: WebRtcIceCandidatesData | null,
     ): Promise<void> {
-        for (const candidate of data?.ice_candidates ?? []) {
+        const candidates = data?.ice_candidates ?? [];
+        if (attempt.pc.remoteDescription === null) {
+            attempt.remoteCandidates.push(...candidates);
+            return;
+        }
+        await this._addRemoteIceCandidates(attempt.pc, candidates);
+    }
+
+    private async _addRemoteIceCandidates(pc: RTCPeerConnection, candidates: WebRtcIceCandidate[]): Promise<void> {
+        for (const candidate of candidates) {
             try {
                 await pc.addIceCandidate(candidate);
             } catch (err) {
@@ -643,15 +657,30 @@ export class WebRtcStreamView extends LitElement {
         }
     }
 
-    private _sendLocalIceCandidates(attempt: StreamAttempt, candidates: WebRtcIceCandidate[]): void {
-        attempt.client
-            .sendCommand("camera_provide_ice_candidates", CAMERA_API_SCHEMA, {
-                node_id: this.nodeId,
-                endpoint_id: this.endpointId,
-                client_session_key: attempt.key,
-                ice_candidates: candidates,
-            })
-            .catch(err => console.warn("[webrtc-stream-view] sending ICE candidates failed", err));
+    /**
+     * Sends all held candidates in one command, one command at a time, until none are held. Does nothing before
+     * `camera_start_stream` is sent, while a send is unanswered, or once the attempt is retired (a refused start
+     * retires it at once). A failed send is logged and its candidates are not sent again. Never rejects.
+     */
+    private async _sendLocalIceCandidates(attempt: StreamAttempt): Promise<void> {
+        if (attempt.sendingCandidates) return;
+        attempt.sendingCandidates = true;
+        try {
+            while (attempt.starting !== null && attempt.stopped === null && attempt.localCandidates.length > 0) {
+                try {
+                    await attempt.client.sendCommand("camera_provide_ice_candidates", CAMERA_API_SCHEMA, {
+                        node_id: this.nodeId,
+                        endpoint_id: this.endpointId,
+                        client_session_key: attempt.key,
+                        ice_candidates: attempt.localCandidates.splice(0),
+                    });
+                } catch (err) {
+                    console.warn("[webrtc-stream-view] sending ICE candidates failed", err);
+                }
+            }
+        } finally {
+            attempt.sendingCandidates = false;
+        }
     }
 
     private _fireStateChange(state: StreamState, errorMessage: string | null): void {

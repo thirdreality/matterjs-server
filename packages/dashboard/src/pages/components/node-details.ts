@@ -16,6 +16,7 @@ import { MatterClient, MatterNode, MatterSoftwareVersion, UpdateSource } from "@
 import {
     mdiCamera,
     mdiChatProcessing,
+    mdiFileExport,
     mdiMicrophone,
     mdiPencil,
     mdiShareVariant,
@@ -31,12 +32,15 @@ import { DeviceType } from "../../client/models/descriptions.js";
 import { showAlertDialog, showPromptDialog } from "../../components/dialog-box/show-dialog-box.js";
 import { showNodeLabelDialog } from "../../components/dialogs/node-label-dialog/show-node-label-dialog.js";
 import { handleAsync, handleAsyncEvent } from "../../util/async-handler.js";
+import "../../components/copy-button.js";
 import "../../components/ha-svg-icon";
 import "../camera-overlay.js";
 import { supportsAudioOnlyLiveView, supportsCameraOverlay, supportsLiveView } from "../../util/camera.js";
 import { getDeviceIcon } from "../../util/device-icons.js";
 import { getEndpointDeviceTypes } from "../../util/endpoints.js";
+import { errorText } from "../../util/error-text.js";
 import { ICD_CLUSTER_ID, icdBadge } from "../../util/icd.js";
+import { downloadNodeExport } from "../../util/node-export.js";
 import { formatManualPairingCode, renderPairingQrCodeDataUri } from "../../util/pairing-code.js";
 import { bindingContext } from "./context.js";
 
@@ -106,6 +110,7 @@ export class NodeDetails extends LitElement {
         // than "Live View", since no video is actually streamed.
         const isAudioOnly = supportsAudioOnlyLiveView(this.node, this.endpoint);
         const badge = icdBadge(this.node.attributes, this.node.available);
+        const firmwareVersion = this._formatSoftwareVersion();
 
         return html`
             <md-list>
@@ -150,6 +155,13 @@ export class NodeDetails extends LitElement {
                     </div>
                     <div slot="supporting-text"><span class="left">Is bridge: </span>${this.node.is_bridge}</div>
                     <div slot="supporting-text"><span class="left">Serialnumber: </span>${this.node.serialNumber}</div>
+                    ${
+                        firmwareVersion
+                            ? html`<div slot="supporting-text">
+                                  <span class="left">Firmware version: </span>${firmwareVersion}
+                              </div>`
+                            : nothing
+                    }
                     ${
                         this.node.matter_version
                             ? html`<div slot="supporting-text">
@@ -220,6 +232,9 @@ export class NodeDetails extends LitElement {
                         <md-outlined-button @click=${handleAsync(() => this._openCommissioningWindow())}
                             >Share<ha-svg-icon slot="icon" .path=${mdiShareVariant}></ha-svg-icon
                         ></md-outlined-button>
+                        <md-outlined-button @click=${() => this._exportNode()}
+                            >Export node<ha-svg-icon slot="icon" .path=${mdiFileExport}></ha-svg-icon
+                        ></md-outlined-button>
                         <md-outlined-button @click=${handleAsync(() => this._remove())}
                             >Remove<ha-svg-icon slot="icon" .path=${mdiTrashCan}></ha-svg-icon
                         ></md-outlined-button>
@@ -260,12 +275,16 @@ export class NodeDetails extends LitElement {
                 title: "Reinterview node",
                 text: "Success!",
             });
-        } catch (err: any) {
+        } catch (err) {
             showAlertDialog({
                 title: "Failed to reinterview node",
-                text: err.message,
+                text: errorText(err),
             });
         }
+    }
+
+    private _exportNode(): void {
+        if (this.node) downloadNodeExport(this.node);
     }
 
     private async _remove() {
@@ -282,10 +301,10 @@ export class NodeDetails extends LitElement {
             await this.client.removeNode(this.node!.node_id);
             // make sure to navigate back to the root if node details was opened
             location.replace("#");
-        } catch (err: any) {
+        } catch (err) {
             showAlertDialog({
                 title: "Failed to remove node",
-                text: err.message,
+                text: errorText(err),
             });
         }
     }
@@ -302,12 +321,14 @@ export class NodeDetails extends LitElement {
         }
     }
 
-    /** "1.5 (1234)" from SoftwareVersionString (0/40/10) + SoftwareVersion (0/40/9); manufacturers mix these up, so show both. */
-    private _formatSoftwareVersion(): string {
+    /** "1.5 (1234)" from SoftwareVersionString (0/40/10) + SoftwareVersion (0/40/9); undefined when neither is available. */
+    private _formatSoftwareVersion(): string | undefined {
         const versionString = this.node?.attributes["0/40/10"];
         const versionNumber = this.node?.attributes["0/40/9"];
-        const str = typeof versionString === "string" && versionString !== "" ? versionString : "unknown";
-        return typeof versionNumber === "number" ? `${str} (${versionNumber})` : str;
+        const str = typeof versionString === "string" && versionString !== "" ? versionString : undefined;
+        const num = typeof versionNumber === "number" ? versionNumber : undefined;
+        if (str !== undefined && num !== undefined) return `${str} (${num})`;
+        return str ?? (num !== undefined ? `${num}` : undefined);
     }
 
     private async _searchUpdate() {
@@ -345,7 +366,7 @@ export class NodeDetails extends LitElement {
                             : nothing
                     }
                     <p>
-                        Current version: <b>${this._formatSoftwareVersion()}</b><br />
+                        Current version: <b>${this._formatSoftwareVersion() ?? "unknown"}</b><br />
                         Do you want to update this node to version
                         <b>${nodeUpdate.software_version_string} (${nodeUpdate.software_version})</b>?
                     </p>
@@ -362,10 +383,10 @@ export class NodeDetails extends LitElement {
         try {
             this._updateInitiated = true;
             await this.client.updateNode(this.node!.node_id, nodeUpdate.software_version);
-        } catch (err: any) {
+        } catch (err) {
             showAlertDialog({
                 title: "Failed to update node",
-                text: err.message,
+                text: errorText(err),
             });
         } finally {
             this._updateInitiated = false;
@@ -396,10 +417,10 @@ export class NodeDetails extends LitElement {
         try {
             this._otaUploadInProgress = true;
             info = await this.client.uploadOtaFile(selectedFile);
-        } catch (err: any) {
+        } catch (err) {
             showAlertDialog({
                 title: "Failed to upload firmware",
-                text: err.message,
+                text: errorText(err),
             });
             return;
         } finally {
@@ -441,17 +462,23 @@ export class NodeDetails extends LitElement {
                         <img src=${qrDataUri} alt="Commissioning QR code" style="width:200px;height:200px;" />
                         <div style="text-align:center;">
                             <div style="font-size:0.8rem;color:var(--md-sys-color-on-surface-variant);">Setup code</div>
-                            <div style="font-size:1.4rem;font-family:monospace;letter-spacing:0.05em;">
-                                ${manualCode}
+                            <div style="display:flex;align-items:center;gap:4px;">
+                                <span style="font-size:1.4rem;font-family:monospace;letter-spacing:0.05em;"
+                                    >${manualCode}</span
+                                >
+                                <copy-button
+                                    label="Copy setup code"
+                                    .value=${shareCode.setup_manual_code}
+                                ></copy-button>
                             </div>
                         </div>
                     </div>
                 `,
             });
-        } catch (err: any) {
+        } catch (err) {
             showAlertDialog({
                 title: "Failed to open commissioning window on node",
-                text: err.message,
+                text: errorText(err),
             });
         }
     }

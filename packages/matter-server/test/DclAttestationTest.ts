@@ -71,11 +71,18 @@ describe("DCL Attestation Enforcement", function () {
         await cleanupTempStorage(serverStoragePath, deviceStoragePath);
     });
 
+    it("refuses an OTA upload and names the option it needs", async function () {
+        const error = await client.sendCommandExpectError("initiate_ota_upload", {});
+
+        expect(error.error_code).to.equal(ServerErrorCode.OtaUploadError);
+        expect(error.details).to.include("--enable-test-net-dcl");
+    });
+
     it("should reject commissioning with a test-net-DCL hint when test certs are not trusted", async function () {
         // The TestLightDevice uses a test PAA. Test PAAs are always seeded into the trust store, but
         // without --enable-test-net-dcl they are not trusted: attestation surfaces a
-        // TrustedAsTestCertificate finding and onAttestationFailure rejects with a clear hint to
-        // enable test-net DCL.
+        // TrustedAsTestCertificate finding as the only failed check, and onAttestationFailure rejects with a clear
+        // hint to enable test-net DCL.
         const error = await client.sendCommandExpectError(
             "commission_with_code",
             { code: MANUAL_PAIRING_CODE, network_only: true },

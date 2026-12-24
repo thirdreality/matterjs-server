@@ -18,6 +18,7 @@ import { customElement, property, state } from "lit/decorators.js";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { clientContext, tickContext } from "../client/client-context.js";
 import { clusters } from "../client/models/descriptions.js";
+import { renderChipList } from "../components/chip-list.js";
 import { showAlertDialog } from "../components/dialog-box/show-dialog-box.js";
 import { showAttributeWriteDialog } from "../components/dialogs/dev/show-attribute-write-dialog.js";
 import { showCommandInvokeDialog } from "../components/dialogs/dev/show-command-invoke-dialog.js";
@@ -25,10 +26,19 @@ import { renderSemanticTagChips } from "../components/semantic-tag-chips.js";
 import "../components/ha-svg-icon";
 import "../pages/components/node-details";
 // Cluster command components (auto-register on import)
+import { toNumber } from "../util/attribute-shapes.js";
 import { computeActiveClusterFeatures } from "../util/cluster-features.js";
 import { DevModeService } from "../util/dev-mode-service.js";
 import { getEndpointLabel } from "../util/endpoint-label.js";
+import { errorText } from "../util/error-text.js";
 import { formatHex, formatNodeAddress, getEffectiveFabricIndex } from "../util/format_hex.js";
+import {
+    decodeLabelList,
+    describeLabelListEntry,
+    FIXED_LABEL_CLUSTER_ID,
+    LABEL_LIST_ATTR,
+    USER_LABEL_CLUSTER_ID,
+} from "../util/label-list.js";
 import { decodeSemanticTagList, DESCRIPTOR_CLUSTER_ID, TAG_LIST_ATTR } from "../util/semantic-tags.js";
 import { infoPanelStyles, notFoundStyles } from "../util/shared-styles.js";
 import {
@@ -292,7 +302,7 @@ class MatterClusterView extends LitElement {
         } catch (err) {
             if (!isSameContext()) return;
             this._refreshState = { ...this._refreshState, [attributeId]: "idle" };
-            const message = err instanceof Error ? err.message : String(err);
+            const message = errorText(err);
             showAlertDialog({ title: "Read failed", text: message }).catch(alertErr =>
                 console.error("Failed to show the read error", alertErr),
             );
@@ -328,7 +338,7 @@ class MatterClusterView extends LitElement {
             if (!isSameContext()) return;
             showAlertDialog({
                 title: "Read failed",
-                text: err instanceof Error ? err.message : String(err),
+                text: errorText(err),
             }).catch(alertErr => console.error("Failed to show the read error", alertErr));
         } finally {
             if (isSameView()) this._unfilteredBusy = { ...this._unfilteredBusy, [attributeId]: false };
@@ -417,7 +427,11 @@ class MatterClusterView extends LitElement {
 
     private _renderClusterInfoPanel(): TemplateResult | typeof nothing {
         const sections = new Array<TemplateResult>();
-        for (const section of [this._renderFeaturesSection(), this._renderTagListSection()]) {
+        for (const section of [
+            this._renderFeaturesSection(),
+            this._renderTagListSection(),
+            this._renderLabelListSection(),
+        ]) {
             if (section !== undefined) sections.push(section);
         }
         if (sections.length === 0) return nothing;
@@ -437,7 +451,7 @@ class MatterClusterView extends LitElement {
         if (knownFeatures.length === 0) return undefined;
 
         const featureMapValue = this.node.attributes[`${this.endpoint}/${this.cluster}/${FEATURE_MAP_ATTR}`];
-        if (featureMapValue === undefined) return undefined;
+        if (toNumber(featureMapValue) === undefined) return undefined;
 
         const activeFeatures = computeActiveClusterFeatures(featureMapValue, knownFeatures);
 
@@ -474,6 +488,28 @@ class MatterClusterView extends LitElement {
             <div class="info-section">
                 <div class="info-section-header">Semantic Tags (TagList)</div>
                 ${tagList.length === 0 ? html`<p class="empty">No semantic tags</p>` : renderSemanticTagChips(tagList)}
+            </div>
+        `;
+    }
+
+    private _renderLabelListSection(): TemplateResult | undefined {
+        if (this.cluster !== USER_LABEL_CLUSTER_ID && this.cluster !== FIXED_LABEL_CLUSTER_ID) return undefined;
+        if (!this.node) return undefined;
+
+        const value = this.node.attributes[`${this.endpoint}/${this.cluster}/${LABEL_LIST_ATTR}`];
+        const labelList = decodeLabelList(value);
+        if (labelList === undefined) return undefined;
+
+        const title = this.cluster === USER_LABEL_CLUSTER_ID ? "User Labels (LabelList)" : "Fixed Labels (LabelList)";
+
+        return html`
+            <div class="info-section">
+                <div class="info-section-header">${title}</div>
+                ${
+                    labelList.length === 0
+                        ? html`<p class="empty">No labels</p>`
+                        : renderChipList(labelList.map(describeLabelListEntry))
+                }
             </div>
         `;
     }

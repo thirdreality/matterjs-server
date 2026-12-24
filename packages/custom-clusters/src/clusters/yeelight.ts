@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Bytes, Decorator } from "@matter/main";
+import { Bytes } from "@matter/main";
 import {
     attribute,
     bool,
@@ -12,8 +12,6 @@ import {
     command,
     enum8,
     field,
-    FieldSemantics,
-    InvalidMetadataError,
     listOf,
     mandatory,
     nullable,
@@ -24,9 +22,9 @@ import {
     uint16,
     uint32,
     uint64,
-    ValueModel,
     writable,
 } from "@matter/main/model";
+import { constraint, entryConstraint } from "../model-helpers.js";
 
 // Vendor clusters of the Yeelight Cube Lite (vendor 0x1312 / 4882, product 4), a 20 x 5 RGB matrix lamp. Names follow
 // the Yeelight app's cluster definitions; field tags and types follow the firmware's decoders (ESP32 firmware
@@ -41,22 +39,6 @@ import {
 // Left out on purpose: setIntensity (0x13120001), setColor (0x13120003) and getPersistEffect (0x1312000c) are listed by
 // the device but never answer; CubeControl's effectModeNext (0x13120000) always fails; YeelightOverTheAir's
 // yeeStartUpdate starts a firmware update.
-
-/**
- * A field's Matter constraint (for a list: its length). matter.js checks it when it encodes a request, so a request
- * the device cannot take safely is refused before it is sent.
- */
-function constraint(definition: string): Decorator.PropertyCollector {
-    return Decorator<Decorator.PropertyCollector>((_target, context) => {
-        const model = FieldSemantics.of(context).mutableModel;
-        if (!(model instanceof ValueModel)) {
-            throw new InvalidMetadataError(
-                `Cannot constrain ${model.path} because ${model.tag} elements have no value`,
-            );
-        }
-        model.constraint = definition;
-    });
-}
 
 /** {@link YeelightCubeControlCluster.rotationAngle} values: the Yeelight app's direction arrows. */
 const enum YeelightRotationAngle {
@@ -149,8 +131,11 @@ export class YeelightBasicConfigCluster {
 }
 
 class YeelightUpdateTopologyRequest {
-    /** Module types ({@link YeelightModuleType}), at most 8; the Yeelight app sends [2, 2, 2, 2] for a Cube Lite. */
-    @field(0x0, listOf(uint8), mandatory)
+    /**
+     * Module types ({@link YeelightModuleType}), at most 8; the Yeelight app sends [2, 2, 2, 2] for a Cube Lite. The
+     * device stores a type above 3 as 4 and then fails every read of {@link YeelightCubeControlCluster.cubeTopology}.
+     */
+    @field(0x0, listOf(uint8), mandatory, entryConstraint("max 3"))
     topology!: number[];
 }
 

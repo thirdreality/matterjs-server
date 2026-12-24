@@ -41,19 +41,19 @@
     },
     "dependencies": {
         "@matter-server/ws-client": "*",
-        "@matter/dcl-data": ">=2026.10.23",
-        "@matter/main": "0.18.0",
-        "@matter/thread-br-client": "0.18.0",
+        "@matter/dcl-data": ">=2026.12.11",
+        "@matter/main": "0.18.2",
+        "@matter/thread-br-client": "0.18.2",
         "sdp-transform": "^3.0.0",
-        "ws": "^8.22.0"
+        "ws": "^8.23.1"
     },
     "devDependencies": {
-        "@types/node": "^26.6.5",
+        "@types/node": "^26.6.11",
         "@types/sdp-transform": "^3.0.0",
         "@types/ws": "^8.18.2"
     },
     "optionalDependencies": {
-        "@matter/nodejs-ble": "0.18.0",
+        "@matter/nodejs-ble": "0.18.2",
         "dbus-next": "npm:@jellybrick/dbus-next@^0.10.3"
     },
     "engines": {

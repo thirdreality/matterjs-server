@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import WebSocket from "ws";
+import { once } from "node:events";
+import WebSocket, { WebSocketServer } from "ws";
 import {
     CommandTimeoutError,
     ConnectionClosedError,
@@ -218,6 +219,30 @@ describe("ws-client", () => {
         });
 
         describe("connection", () => {
+            it("rejects connect when the server closes before sending server info", async () => {
+                const closingServer = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+                closingServer.on("connection", ws => ws.close(1001, "server shutting down"));
+                await once(closingServer, "listening");
+                try {
+                    const address = closingServer.address();
+                    if (typeof address !== "object" || address === null) throw new Error("server has no TCP address");
+                    const closingClient = new MatterClient(`ws://127.0.0.1:${address.port}/ws`, createNodeWebSocket);
+                    let lost = false;
+                    closingClient.addEventListener("connection_lost", () => (lost = true));
+
+                    let refusal: unknown;
+                    try {
+                        await closingClient.connect();
+                    } catch (error) {
+                        refusal = error;
+                    }
+                    expect(refusal).to.be.instanceOf(Error);
+                    expect(lost).to.be.true;
+                } finally {
+                    await new Promise(resolve => closingServer.close(resolve));
+                }
+            });
+
             it("should connect and receive server info", async () => {
                 await client.connect();
                 expect(client.connection.connected).to.be.true;
@@ -392,6 +417,50 @@ describe("ws-client", () => {
                 expect(server.getReceivedCommands().map(({ message }) => message.command)).to.deep.equal([
                     "write_attribute",
                 ]);
+            });
+
+            it("sends writeAtomicAttribute on schema 15 and refuses it below", async () => {
+                await server.stop();
+                server = new MockMatterServer({ serverInfo: { schema_version: 15 } });
+                const received = new Array<unknown>();
+                server.onCommand("write_atomic_attribute", args => {
+                    received.push(args);
+                    return [];
+                });
+                await server.start();
+                client = new MatterClient(server.url, createNodeWebSocket);
+                await client.connect();
+                await client.writeAtomicAttribute(1, "1/513/80", [], 7, {
+                    atomicTimeoutMs: 8000,
+                    ignoreDataVersionMismatch: true,
+                });
+                await client.writeAtomicAttribute(1, "1/513/80", [], undefined, { skipDataVersionCheck: true });
+
+                expect(received).to.deep.equal([
+                    {
+                        node_id: 1,
+                        attribute_path: "1/513/80",
+                        value: [],
+                        data_version: 7,
+                        ignore_data_version_mismatch: true,
+                        atomic_timeout_ms: 8000,
+                    },
+                    { node_id: 1, attribute_path: "1/513/80", value: [], skip_data_version_check: true },
+                ]);
+
+                await server.stop();
+                server = new MockMatterServer({ serverInfo: { schema_version: 14 } });
+                await server.start();
+                client = new MatterClient(server.url, createNodeWebSocket);
+                await client.connect();
+                let refusal: unknown;
+                try {
+                    await client.writeAtomicAttribute(1, "1/513/80", [], 7);
+                } catch (error) {
+                    refusal = error;
+                }
+                expect(refusal).to.be.instanceOf(InvalidServerVersion);
+                expect(server.getReceivedCommands()).to.deep.equal([]);
             });
 
             it("sends batchedDeviceCommands as one request and refuses it below schema 14", async () => {

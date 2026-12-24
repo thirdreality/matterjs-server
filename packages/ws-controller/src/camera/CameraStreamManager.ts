@@ -5,7 +5,7 @@
  */
 
 import type { CameraStreamProvenance } from "@matter-server/ws-client";
-import { Logger, MaybePromise, Observable, Time } from "@matter/main";
+import { errorOf, Logger, MaybePromise, Observable, Time } from "@matter/main";
 import type { EndpointNumber, NodeId } from "@matter/main";
 import { CameraAvStreamManagement } from "@matter/main/clusters/camera-av-stream-management";
 import { WebRtcTransportDefinitions } from "@matter/main/clusters/web-rtc-transport-definitions";
@@ -74,16 +74,19 @@ import {
     computeVideoEnvelope,
     findDegradedVideoStream,
     encodedPixelRate,
+    encodersPinned,
     findReusableVideoStream,
+    isDeallocatableVideoStream,
     freeEncodedPixelRate,
     satisfiesAudioCallerBounds,
     satisfiesVideoCallerBounds,
     statedHints,
+    requestVideoLimits,
     trackRequest,
     usageRank,
     videoCallerBounds,
 } from "./streamPolicy.js";
-import type { AudioHints, RateDistortionPoint, TrackRequest, VideoHints } from "./streamPolicy.js";
+import type { AudioHints, RateDistortionPoint, TrackRequest, VideoCeiling, VideoHints } from "./streamPolicy.js";
 import { firstVideoWindow, MAX_VIDEO_ASKS, VideoWindowSearch } from "./videoWindowSearch.js";
 import type { VideoRefusal } from "./videoWindowSearch.js";
 import {
@@ -129,7 +132,7 @@ function givenUpSessionError(refusal: SessionTrackRefusal, webRtcSessionId: numb
         const failure =
             end === undefined
                 ? `the camera did not answer EndSession within ${DEVICE_CLEANUP_BUDGET_MS} ms`
-                : `EndSession failed (${end.error instanceof Error ? end.error.message : String(end.error)})`;
+                : `EndSession failed (${errorOf(end.error).message})`;
         return ServerError.sdkStackError(
             `WebRTC session ${webRtcSessionId} was given up (${reason ?? "it ended before this server could track it"}), but ${failure}; the server ends it at the camera's next report if the camera still lists it`,
         );
@@ -294,6 +297,19 @@ function refusalText(refusal: MediaRefusal, kind: "video" | "audio"): string {
         default:
             return `states a=${refusal.direction} on the ${kind} section`;
     }
+}
+
+function videoCeilingText(ceiling: VideoCeiling): string {
+    return `${ceiling.maxResolution.width}x${ceiling.maxResolution.height} at ${ceiling.maxFrameRate} fps`;
+}
+
+/** Frame size and pixel rate count the coded frame (each side rounded up to the codec's block size). */
+function decodeLimitsText(limits: SelectedVideoCodecLimits): string {
+    const parts = new Array<string>();
+    if (limits.maxPixels !== undefined) parts.push(`frame size ${limits.maxPixels} px`);
+    if (limits.maxPixelsPerSecond !== undefined) parts.push(`pixel rate ${limits.maxPixelsPerSecond} px/s`);
+    if (limits.maxFrameRate !== undefined) parts.push(`frame rate ${limits.maxFrameRate} fps`);
+    return parts.join(", ");
 }
 
 function occupyingStream(kind: StreamKind, streamId: number, referenceCount: number): CameraOccupyingStreamDetail {
@@ -549,7 +565,7 @@ export interface StartStreamArgs {
     allowEviction?: boolean;
     /** Defaults to false, which rewrites the offer's sending audio sections so they do not send. */
     talkback?: boolean;
-    /** Called with the camera's session id before the camera can send signalling for it. */
+    /** Called with the camera's session id before any signalling for it is delivered. */
     sessionEstablishing?: (webRtcSessionId: number) => void;
     /**
      * The owner's own name for the session, unique among its starting and tracked sessions. It names the
@@ -1050,7 +1066,7 @@ export class CameraStreamManager {
         if (unexpected) {
             logger.warn(`No ${track} stream for node ${nodeId}; continuing without it:`, reason);
         } else {
-            const text = reason instanceof Error ? reason.message : String(reason);
+            const text = errorOf(reason).message;
             logger.info(`No ${track} stream for node ${nodeId}; continuing without it: ${text}`);
         }
         return undefined;
@@ -1144,9 +1160,16 @@ export class CameraStreamManager {
             maxNetworkBandwidth: state.maxNetworkBandwidth,
         };
 
+        const limits = requestVideoLimits(args.limits, args.hints);
+        const statedMaxResolution = args.hints?.maxResolution;
+        if (limits !== args.limits && statedMaxResolution !== undefined) {
+            logger.info(
+                `Node ${nodeId} endpoint ${endpointId}: max_resolution ${statedMaxResolution.width}x${statedMaxResolution.height} raises the offer's ${videoCodecName(codec)} decode limits (${decodeLimitsText(args.limits)}) to ${decodeLimitsText(limits)}`,
+            );
+        }
         const selection = computeVideoEnvelope({
             capabilities,
-            limits: args.limits,
+            limits,
             hints: args.hints,
             overlays: overlaySelection.overlays,
         });
@@ -1159,6 +1182,11 @@ export class CameraStreamManager {
                 bound: { field: selection.field, requested: selection.requested, limit: selection.limit },
             });
         }
+        if (selection.beforeOffer !== undefined) {
+            logger.info(
+                `Node ${nodeId} endpoint ${endpointId}: the offer's ${videoCodecName(codec)} decode limits (${decodeLimitsText(limits)}) lower the video ceiling from ${videoCeilingText(selection.beforeOffer)} to ${videoCeilingText(selection.plan.envelope)}`,
+            );
+        }
         // Ladder-local copies; freeing updates these, never `state`. Unreported snapshot streams count
         // because the report lags a `camera_snapshot` followed by `camera_start_stream`.
         let liveStreams = state.allocatedVideoStreams;
@@ -1169,7 +1197,7 @@ export class CameraStreamManager {
         // Never freed or listed as occupying: only the device can state their reference counts.
         const unreported = this.unreportedVideoStreams(nodeId, endpointId, liveStreams);
 
-        const bounds = videoCallerBounds(args.limits, args.hints);
+        const bounds = videoCallerBounds(limits, args.hints);
         // Unreported allocations count, so the free budget is not overstated.
         const fitsBudget =
             (without?: AllocatedVideoStream) =>
@@ -1185,7 +1213,7 @@ export class CameraStreamManager {
             [...liveStreams, ...unreported],
             selection.plan,
             bounds,
-            candidate => firstVideoWindow(selection.plan, fitsBudget(candidate))?.maxFrameRate,
+            candidate => firstVideoWindow(selection.plan, fitsBudget(candidate)),
             streamUsage,
         );
         if (reused !== undefined) {
@@ -1196,8 +1224,6 @@ export class CameraStreamManager {
             };
         }
 
-        const search = new VideoWindowSearch(selection.plan, fitsBudget());
-
         // Another controller's stream the degraded rung could hand out is never evicted for the same request.
         // Each candidate is tried once, freed or not, so the candidate lists strictly shrink.
         let videoCandidates = liveStreams.filter(
@@ -1206,6 +1232,24 @@ export class CameraStreamManager {
                 !satisfiesVideoCallerBounds(stream, bounds),
         );
         let snapshotCandidates = liveSnapshotStreams;
+
+        const pinned = encodersPinned({
+            maxConcurrentEncoders: state.maxConcurrentEncoders,
+            videoStreams: [...liveStreams, ...unreported],
+            snapshotStreams: liveSnapshotStreams,
+            canFreeVideo: stream =>
+                allowEviction && videoCandidates.includes(stream) && isDeallocatableVideoStream(stream),
+            canFreeSnapshot: stream => allowEviction && stream.referenceCount === 0,
+        });
+        if (pinned) {
+            logger.info(
+                `Node ${nodeId} endpoint ${endpointId}: streams this request cannot free hold all ${state.maxConcurrentEncoders} encoders; asking once for the first window, which the camera can only answer with a stream it has`,
+            );
+        }
+        // The one ask is the first window, not the certification window the last ask would be.
+        const search = pinned
+            ? new VideoWindowSearch({ ...selection.plan, certificationWindow: undefined }, fitsBudget(), 1)
+            : new VideoWindowSearch(selection.plan, fitsBudget());
 
         let lastStatus: number | undefined;
         let answeredOutsideBounds: number | undefined;
@@ -1349,8 +1393,7 @@ export class CameraStreamManager {
                     break;
                 }
                 const withinEnvelope =
-                    findReusableVideoStream([current], selection.plan, bounds, () => envelope.maxFrameRate) !==
-                    undefined;
+                    findReusableVideoStream([current], selection.plan, bounds, () => envelope) !== undefined;
                 return reporting({
                     streamId,
                     envelope: envelopeOfVideoStream(current),
@@ -1405,7 +1448,7 @@ export class CameraStreamManager {
             });
         }
 
-        if (answeredOutsideBounds !== undefined || search.outcome === "unservable") {
+        if (answeredOutsideBounds !== undefined || (!pinned && search.outcome === "unservable")) {
             throw ServerError.cameraStreamIncompatible({
                 reason: "bounds",
                 track: "video",

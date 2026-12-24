@@ -27,6 +27,7 @@ import {
     AVSUM_CLUSTER_ID,
     clampMptzDelta,
     moveToPreset,
+    PRESET_NAME_MAX_BYTES,
     readDptzStreams,
     readFeatures,
     readMovementState,
@@ -37,6 +38,7 @@ import {
     removePreset,
     savePreset,
 } from "../../../util/avsum.js";
+import { errorText } from "../../../util/error-text.js";
 import { BaseClusterCommands } from "../base-cluster-commands.js";
 import { registerClusterCommands } from "../registry.js";
 
@@ -308,7 +310,7 @@ class AvsumClusterCommands extends BaseClusterCommands {
     }
 
     private _isBusy(err: unknown): boolean {
-        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        const msg = errorText(err).toLowerCase();
         return msg.includes("busy");
     }
 
@@ -328,7 +330,7 @@ class AvsumClusterCommands extends BaseClusterCommands {
                 this._showBusy();
                 return;
             }
-            showAlertDialog({ title: "Move failed", text: err instanceof Error ? err.message : String(err) });
+            showAlertDialog({ title: "Move failed", text: errorText(err) });
         }
     }
 
@@ -339,7 +341,7 @@ class AvsumClusterCommands extends BaseClusterCommands {
             await moveToPreset(this.client, node.node_id, endpoint, presetId);
         } catch (err) {
             if (!this.isSameContext(node, endpoint)) return;
-            const msg = err instanceof Error ? err.message : String(err);
+            const msg = errorText(err);
             if (this._isBusy(err)) return this._showBusy();
             if (msg.toLowerCase().includes("not_found")) {
                 this._toast = "Preset removed";
@@ -367,7 +369,7 @@ class AvsumClusterCommands extends BaseClusterCommands {
             await savePreset(this.client, node.node_id, endpoint, preset.name, presetId);
         } catch (err) {
             if (this.isSameContext(node, endpoint)) {
-                showAlertDialog({ title: "Update failed", text: err instanceof Error ? err.message : String(err) });
+                showAlertDialog({ title: "Update failed", text: errorText(err) });
             }
         }
     }
@@ -375,13 +377,13 @@ class AvsumClusterCommands extends BaseClusterCommands {
     private async _renamePreset(presetId: number, currentName: string) {
         const node = this.node;
         const endpoint = this.endpoint;
-        const next = window.prompt("New name (max 32 chars)", currentName);
+        const next = window.prompt(`New name (max ${PRESET_NAME_MAX_BYTES} bytes)`, currentName);
         if (typeof next !== "string" || !next.trim()) return;
         try {
-            await savePreset(this.client, node.node_id, endpoint, next.trim().slice(0, 32), presetId);
+            await savePreset(this.client, node.node_id, endpoint, next.trim(), presetId);
         } catch (err) {
             if (this.isSameContext(node, endpoint)) {
-                showAlertDialog({ title: "Rename failed", text: err instanceof Error ? err.message : String(err) });
+                showAlertDialog({ title: "Rename failed", text: errorText(err) });
             }
         }
     }
@@ -399,7 +401,7 @@ class AvsumClusterCommands extends BaseClusterCommands {
             await removePreset(this.client, node.node_id, endpoint, presetId);
         } catch (err) {
             if (this.isSameContext(node, endpoint)) {
-                showAlertDialog({ title: "Remove failed", text: err instanceof Error ? err.message : String(err) });
+                showAlertDialog({ title: "Remove failed", text: errorText(err) });
             }
         }
     }
@@ -408,14 +410,14 @@ class AvsumClusterCommands extends BaseClusterCommands {
         if (!this.node) return;
         const node = this.node;
         const endpoint = this.endpoint;
-        const name = this._newPresetName.trim().slice(0, 32);
+        const name = this._newPresetName.trim();
         if (!name) return;
         try {
             await savePreset(this.client, node.node_id, endpoint, name);
             if (this.isSameContext(node, endpoint)) this._newPresetName = "";
         } catch (err) {
             if (!this.isSameContext(node, endpoint)) return;
-            const msg = err instanceof Error ? err.message : String(err);
+            const msg = errorText(err);
             if (msg.toLowerCase().includes("resource_exhausted")) {
                 const max = readPresets(node, endpoint).max;
                 this._toast = `Preset list full (${max})`;

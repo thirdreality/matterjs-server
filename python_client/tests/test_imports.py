@@ -77,6 +77,8 @@ def test_custom_cluster_imports():
         NeoCluster,
         ThirdRealityMeteringCluster,
         WagoCluster,
+        ZimiSenoaCluster,
+        ZimiSwitchCluster,
     )
 
     assert EveCluster is not None
@@ -91,6 +93,11 @@ def test_custom_cluster_imports():
     assert hasattr(IkeaValveCalibrationCluster.Attributes, "CalibrationStatus")
     assert hasattr(IkeaValveCalibrationCluster.Attributes, "LastCalibrationError")
     assert hasattr(IkeaValveCalibrationCluster.Commands, "TriggerCalibration")
+    assert hasattr(ZimiSenoaCluster.Attributes, "LEDMode")
+    assert ZimiSenoaCluster.Enums.LEDModeEnum.kFixed == 1
+    assert hasattr(ZimiSenoaCluster.Attributes, "OnColor")
+    assert hasattr(ZimiSwitchCluster.Attributes, "PowerLockEnable")
+    assert hasattr(ZimiSwitchCluster.Attributes, "AutoOffTimeSecond")
 
 
 def test_eve_new_attributes_exist():
@@ -125,6 +132,44 @@ def test_heiman_short_attribute_ids():
     assert HeimanCluster.Attributes.AlarmMute.attribute_id == 0x0015
     assert HeimanCluster.Attributes.LowPowerMode.attribute_id == 0x0016
     assert HeimanCluster.Attributes.IndicatorEnable.attribute_id == 0x1004
+
+
+def test_heiman_function_specific_clusters():
+    """Heiman's published clusters expose their attributes, struct, enums and command fields."""
+    from chip.clusters.Types import NullValue
+    from chip.tlv import uint
+    from matter_server.common.custom_clusters import (
+        HeimanSmokeCoCluster,
+        HeimanSoundCluster,
+        HeimanSystemSettingsCluster,
+        HeimanTemperatureHumidityCluster,
+        HeimanVisualIndicatorCluster,
+    )
+
+    climate = HeimanTemperatureHumidityCluster
+    assert climate.id == 0x120BFE90
+    assert climate.Attributes.TemperatureOffset.attribute_type.Type == (int | None)
+    assert climate.Attributes.VpdLowThreshold.attribute_id == 0x0011
+
+    assert HeimanSmokeCoCluster.id == 0x120BFE91
+    assert HeimanSmokeCoCluster.Attributes.SmokeRawValue.FromTagDictOrRawValue(None) == NullValue
+    assert HeimanSmokeCoCluster.Attributes.SmokeRawValue.FromTagDictOrRawValue(b"\x01\xff") == b"\x01\xff"
+    assert HeimanSmokeCoCluster.Enums.SmokeParticleTypeEnum.kFoam == 4
+
+    assert HeimanVisualIndicatorCluster.id == 0x120BFE92
+    assert HeimanVisualIndicatorCluster.Attributes.IndicatorLightLevelControl.attribute_id == 0x0001
+
+    sound = HeimanSoundCluster
+    assert sound.id == 0x120BFE93
+    assert int(sound.Bitmaps.SoundBitmap.kTone911) == 0x40
+    start = sound.Commands.StartSiren(sound=sound.Bitmaps.SoundBitmap.kDoorbell, duration=uint(60))
+    assert start.ToTLV() == bytes.fromhex("1524000424013c18")
+
+    settings = HeimanSystemSettingsCluster
+    assert settings.id == 0x120BFEFF
+    schedule = settings.Structs.HeimanDoNotDisturbScheduleStruct(startMinute=uint(1200), endMinute=uint(480))
+    assert settings.Attributes.DoNotDisturbSchedule.FromTagDictOrRawValue({0: uint(1200), 1: uint(480)}) == schedule
+    assert settings.Commands.PermitChildDeviceJoin.command_id == 0x00
 
 
 def test_yeelight_vendor_ids():
@@ -223,13 +268,13 @@ def test_wago_window_covering_extension_attributes_exist() -> None:
     assert tags["wagoBlindType"] == 0x15340005
 
 
-def test_aqara_fp400_clusters():
-    """Aqara FP400 clusters expose structs, linked responses and signed fields."""
+def test_aqara_ambient_sensing_clusters():
+    """Aqara ambient sensing clusters expose structs, linked responses and signed fields."""
     from chip.tlv import uint
     from matter_server.common.custom_clusters import (
         AqaraAmbientSensingConfigurationCluster,
+        AqaraAmbientSensingUnionCluster,
         AqaraOccupantLocationCluster,
-        AqaraRadarSensingUnionCluster,
     )
 
     config = AqaraAmbientSensingConfigurationCluster
@@ -240,29 +285,116 @@ def test_aqara_fp400_clusters():
     assert config.Commands.SetZones.response_type == "SetZonesResponse"
     assert config.Commands.RemoveZone.response_type == "RemoveZoneResponse"
 
-    zone = config.Structs.AqaraZoneStruct(
-        zoneID=uint(1), zoneType=uint(0), cells=b"\x00" * 40, enabled=True
+    zone_type = config.Enums.ZoneTypeEnum.kLivingRoom
+    zone = config.Structs.AqaraZoneInfoStruct(
+        zoneID=uint(1),
+        zoneType=zone_type,
+        zoneBitmask=b"\x00" * 40,
+        zoneProximityDetectionEnable=True,
     )
     decoded = config.Attributes.Zones.FromTagDictOrRawValue(
-        [{0: uint(1), 1: uint(0), 2: b"\x00" * 40, 3: True}]
+        [{0: uint(1), 1: uint(zone_type), 2: b"\x00" * 40, 3: True}]
     )
     assert decoded == [zone]
+    assert zone.descriptor.GetFieldByLabel("zoneBitmask").Type is bytes
 
-    assert AqaraRadarSensingUnionCluster.id == 0x115FFC0B
-    assert AqaraRadarSensingUnionCluster.Events.MotionDetected.event_id == 0
+    union = AqaraAmbientSensingUnionCluster
+    assert union.id == 0x115FFC0B
+    assert union.Attributes.CurrentHumanCount.attribute_id == 0x0002
+    assert union.Events.MotionState.event_id == 0
+    assert union.Events.HumanExitCountDelta.event_id == 5
 
     location = AqaraOccupantLocationCluster
     assert location.id == 0x115FFC0C
     assert location.Attributes.ActivityState.attribute_id == 0x0007
-    target = location.Structs.AqaraTargetStruct
-    # required fields are plain (signed) types; only inZoneID is optional
-    assert target.descriptor.GetFieldByLabel("x").Type is int
-    assert target.descriptor.GetFieldByLabel("inZoneID").Type == (uint | None)
-    assert zone.descriptor.GetFieldByLabel("cells").Type is bytes
-    event = location.Events.LocationInfo(
-        targets=[target(targetID=uint(0), x=-5, y=228, cell=uint(1032))]
+    target = location.Structs.AqaraTargetLocationInfoStruct
+    assert target.descriptor.GetFieldByLabel("targetXCoordinate").Type is int
+    assert target.descriptor.GetFieldByLabel("dynPnts").Type is int
+    assert target.descriptor.GetFieldByLabel("mmsPnts").Type is int
+    assert target.descriptor.GetFieldByLabel("trackingState").Type is uint
+    assert target.descriptor.GetFieldByLabel("targetZoneID").Type == (uint | None)
+    event = location.Events.Location(
+        location=[
+            target(
+                targetID=uint(0),
+                targetXCoordinate=-5,
+                targetYCoordinate=228,
+                dynPnts=40,
+                mmsPnts=7,
+                trackingState=uint(11),
+                targetType=location.Enums.TargetTypeEnum.kUnknown,
+                targetPosture=location.Enums.PostureEnum.kUnknown,
+                targetZoneID=uint(0),
+            ),
+            target(
+                targetID=uint(1),
+                targetXCoordinate=10,
+                targetYCoordinate=20,
+                dynPnts=0,
+                mmsPnts=3,
+                trackingState=uint(0),
+                targetType=location.Enums.TargetTypeEnum.kUnknown,
+                targetPosture=location.Enums.PostureEnum.kSuspectedFall,
+            ),
+        ]
     )
-    assert location.Events.LocationInfo.FromTLV(event.ToTLV()).targets[0].x == -5
+    decoded_event = location.Events.Location.FromTLV(event.ToTLV())
+    assert decoded_event.location[0].targetXCoordinate == -5
+    assert decoded_event.location[0].dynPnts == 40
+    assert decoded_event.location[0].trackingState == 11
+    assert decoded_event.location[0].targetZoneID == 0
+    assert decoded_event.location[1].targetZoneID is None
+    assert decoded_event.location[1].targetPosture == location.Enums.PostureEnum.kSuspectedFall
+
+
+def test_aqara_lighting_cluster():
+    """The Aqara lighting cluster decodes the attribute values a Floor Lamp T1 reports."""
+    from chip.clusters.Types import NullValue
+    from chip.tlv import uint
+    from matter_server.common.custom_clusters import AqaraLightingCluster
+
+    lighting = AqaraLightingCluster
+    assert lighting.id == 0x115FFC0F
+    assert lighting.Attributes.MaxBrightness.attribute_id == 0x0001
+    assert lighting.Attributes.CurrentEffectID.attribute_id == 0x0006
+    assert lighting.Attributes.ColorTemperatureMode.attribute_id == 0x0022
+    assert lighting.Commands.StartEffect.command_id == 0x00
+    assert lighting.Commands.StartEffect.response_type == "StartEffectResponse"
+    assert lighting.Commands.RemoveUserDefinedEffects.response_type == "RemoveUserDefinedEffectsResponse"
+
+    labels = lighting.Enums.BuiltInEffectLabelIDEnum
+    built_in = lighting.Attributes.BuiltInEffects.FromTagDictOrRawValue([{0: uint(1), 1: uint(18)}])
+    assert built_in == [
+        lighting.Structs.AqaraBuiltInEffectStruct(effectID=uint(1), builtInEffectLabelID=labels.kReading)
+    ]
+    assert labels.kUnknownEnumValue not in {label.value for label in labels if label is not labels.kUnknownEnumValue}
+
+    assert lighting.Attributes.CurrentEffectID.FromTagDictOrRawValue(None) is NullValue
+    assert lighting.Attributes.UserDefinedEffects.FromTagDictOrRawValue([]) == []
+    assert lighting.Attributes.InstallationConfiguration.FromTagDictOrRawValue({}) == (
+        lighting.Structs.AqaraInstallationConfigurationStruct()
+    )
+
+
+def test_aqara_lighting_music_sync():
+    """Music Sync keeps feature bit 4, attribute IDs 0x0013 to 0x0018 and its effect enum values."""
+    from matter_server.common.custom_clusters import AqaraLightingCluster
+
+    lighting = AqaraLightingCluster
+    attributes = lighting.Attributes
+    assert int(lighting.Bitmaps.Feature.kMusicSync) == 0x10
+    assert [
+        attributes.EnableMusicSync.attribute_id,
+        attributes.SupportedMusicSyncEffects.attribute_id,
+        attributes.MusicSyncEffect.attribute_id,
+        attributes.MusicSyncSensitivity.attribute_id,
+        attributes.MusicSyncColorList.attribute_id,
+        attributes.MaxMusicSyncColors.attribute_id,
+    ] == list(range(0x0013, 0x0019))
+
+    effects = lighting.Enums.MusicSyncEffectIDEnum
+    assert attributes.MusicSyncEffect.FromTagDictOrRawValue(0) == effects.kUndefined
+    assert attributes.SupportedMusicSyncEffects.FromTagDictOrRawValue([2, 3]) == [effects.kPulse, effects.kRunning]
 
 
 def test_signed_custom_cluster_attributes():

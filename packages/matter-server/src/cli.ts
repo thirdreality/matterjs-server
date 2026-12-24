@@ -262,13 +262,13 @@ export function parseCliArgs(argv?: string[]): CliOptions {
         .addOption(
             new Option(
                 "--default-fabric-label <label>",
-                "Pin the fabric label to this value and ignore set_default_fabric_label WebSocket requests",
+                "Pin the fabric label to this value, cut to 32 UTF-8 bytes, and ignore set_default_fabric_label WebSocket requests",
             ).env("DEFAULT_FABRIC_LABEL"),
         )
         .addOption(
             new Option(
                 "--enable-test-net-dcl [value]",
-                "Enable test-net DCL certificates and OTA updates additionally to Production DCL",
+                "Enable test-net DCL certificates and OTA updates additionally to Production DCL; also commissions devices that do not report the vendor or product id the Certification Declaration is checked against",
             )
                 .argParser(parseBooleanEnv)
                 .preset(true)

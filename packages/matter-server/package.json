@@ -49,8 +49,8 @@
         "@matter-server/mqtt-bridge": "*",
         "@matter-server/ws-client": "*",
         "@matter-server/ws-controller": "*",
-        "@matter/main": "0.18.0",
-        "commander": "^15.0.0",
+        "@matter/main": "0.18.2",
+        "commander": "^15.1.0",
         "express": "^5.3.0"
     },
     "bundleDependencies": [
@@ -62,10 +62,10 @@
         "@matter-server/ws-controller"
     ],
     "devDependencies": {
-        "@matter/nodejs": "0.18.0",
-        "@matter/testing": "0.18.0",
+        "@matter/nodejs": "0.18.2",
+        "@matter/testing": "0.18.2",
         "@types/express": "^5.0.6",
-        "@types/node": "^26.6.5"
+        "@types/node": "^26.6.11"
     },
     "engines": {
         "node": ">=22.13.0"

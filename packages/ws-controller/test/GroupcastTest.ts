@@ -5,8 +5,10 @@
  */
 
 import { AttributeId, ClusterId, Endpoint, FabricIndex, GroupId, NodeId, ServerNode } from "@matter/main";
+import { Binding } from "@matter/main/clusters/binding";
 import { EnergyEvse } from "@matter/main/clusters/energy-evse";
 import { GroupKeyManagement } from "@matter/main/clusters/group-key-management";
+import { Groups } from "@matter/main/clusters/groups";
 import { OnOff } from "@matter/main/clusters/on-off";
 import { FabricManager, PeerAddress } from "@matter/main/protocol";
 import { CameraControllerEndpoint, ControllerCommandHandler } from "../src/controller/ControllerCommandHandler.js";
@@ -92,8 +94,8 @@ describe("groupcast", () => {
 
             await handler.handleGroupWriteAttribute({
                 nodeId: GROUP_NODE_ID,
-                clusterId: ClusterId(OnOff.Cluster.id),
-                attributeId: AttributeId(OnOff.Cluster.attributes.onTime.id),
+                clusterId: ClusterId(OnOff.id),
+                attributeId: AttributeId(OnOff.attributes.onTime.id),
                 value: 5,
             });
 
@@ -109,8 +111,8 @@ describe("groupcast", () => {
             expect(write.timedRequest).to.equal(false);
             expect(write.writeRequests.length).to.equal(1);
             expect(write.writeRequests[0].path.endpointId).to.equal(undefined);
-            expect(write.writeRequests[0].path.clusterId).to.equal(OnOff.Cluster.id);
-            expect(write.writeRequests[0].path.attributeId).to.equal(OnOff.Cluster.attributes.onTime.id);
+            expect(write.writeRequests[0].path.clusterId).to.equal(OnOff.id);
+            expect(write.writeRequests[0].path.attributeId).to.equal(OnOff.attributes.onTime.id);
         });
 
         it("refuses an unknown attribute before building an address", async () => {
@@ -119,7 +121,7 @@ describe("groupcast", () => {
             const error = await rejection(
                 handler.handleGroupWriteAttribute({
                     nodeId: GROUP_NODE_ID,
-                    clusterId: ClusterId(OnOff.Cluster.id),
+                    clusterId: ClusterId(OnOff.id),
                     attributeId: AttributeId(0x0042),
                     value: 1,
                 }),
@@ -129,6 +131,37 @@ describe("groupcast", () => {
             expect((error as ServerError).message).to.contain("66");
             expect(capture.addresses.length).to.equal(0);
         });
+
+        it("refuses a Binding entry that names a fabric, before anything is sent", async () => {
+            const { handler, capture } = stubHandler(freshCapture());
+
+            const error = await rejection(
+                handler.handleGroupWriteAttribute({
+                    nodeId: GROUP_NODE_ID,
+                    clusterId: ClusterId(Binding.id),
+                    attributeId: AttributeId(Binding.attributes.binding.id),
+                    value: [{ 1: 5, 2: 6, 254: 3 }],
+                }),
+            );
+            expect(error).to.be.instanceOf(ServerError);
+            if (error instanceof ServerError) {
+                expect(error.code).to.equal(ServerErrorCode.InvalidArguments);
+            }
+            expect(capture.addresses.length).to.equal(0);
+        });
+
+        it("accepts a Binding entry with FabricIndex 0", async () => {
+            const { handler, capture } = stubHandler(freshCapture());
+
+            await handler.handleGroupWriteAttribute({
+                nodeId: GROUP_NODE_ID,
+                clusterId: ClusterId(Binding.id),
+                attributeId: AttributeId(Binding.attributes.binding.id),
+                value: [{ 1: 5, 2: 6, 254: 0 }],
+            });
+
+            expect(capture.writes.length).to.equal(1);
+        });
     });
 
     describe("handleGroupInvoke", () => {
@@ -137,7 +170,7 @@ describe("groupcast", () => {
 
             await handler.handleGroupInvoke({
                 nodeId: GROUP_NODE_ID,
-                clusterId: ClusterId(OnOff.Cluster.id),
+                clusterId: ClusterId(OnOff.id),
                 commandName: "toggle",
                 data: {},
             });
@@ -151,8 +184,8 @@ describe("groupcast", () => {
             expect(invoke.timedRequest).to.equal(false);
             expect(invoke.invokeRequests.length).to.equal(1);
             expect(invoke.invokeRequests[0].commandPath.endpointId).to.equal(undefined);
-            expect(invoke.invokeRequests[0].commandPath.clusterId).to.equal(OnOff.Cluster.id);
-            expect(invoke.invokeRequests[0].commandPath.commandId).to.equal(OnOff.Cluster.commands.toggle.id);
+            expect(invoke.invokeRequests[0].commandPath.clusterId).to.equal(OnOff.id);
+            expect(invoke.invokeRequests[0].commandPath.commandId).to.equal(OnOff.commands.toggle.id);
         });
 
         it("refuses a command the cluster does not define before building an address", async () => {
@@ -161,7 +194,7 @@ describe("groupcast", () => {
             const error = await rejection(
                 handler.handleGroupInvoke({
                     nodeId: GROUP_NODE_ID,
-                    clusterId: ClusterId(OnOff.Cluster.id),
+                    clusterId: ClusterId(OnOff.id),
                     commandName: "notACommand",
                     data: {},
                 }),
@@ -172,13 +205,29 @@ describe("groupcast", () => {
             expect(capture.addresses.length).to.equal(0);
         });
 
+        it("refuses a response command before building an address", async () => {
+            const { handler, capture } = stubHandler(freshCapture());
+
+            const error = await rejection(
+                handler.handleGroupInvoke({
+                    nodeId: GROUP_NODE_ID,
+                    clusterId: ClusterId(Groups.id),
+                    commandName: "addGroupResponse",
+                    data: {},
+                }),
+            );
+            expect(error).to.be.instanceOf(ServerError).with.property("code", ServerErrorCode.InvalidArguments);
+            expect(error).to.have.property("message").that.contains("addGroupResponse");
+            expect(capture.addresses.length).to.equal(0);
+        });
+
         it("refuses a command the specification requires to be invoked as a timed request", async () => {
             const { handler, capture } = stubHandler(freshCapture());
 
             const error = await rejection(
                 handler.handleGroupInvoke({
                     nodeId: GROUP_NODE_ID,
-                    clusterId: ClusterId(EnergyEvse.Cluster.id),
+                    clusterId: ClusterId(EnergyEvse.id),
                     commandName: "disable",
                     data: {},
                 }),
@@ -243,7 +292,7 @@ describe("groupcast against a commissioned controller", () => {
         await MockTime.resolve(
             handler.handleGroupInvoke({
                 nodeId: GROUP_NODE_ID,
-                clusterId: ClusterId(OnOff.Cluster.id),
+                clusterId: ClusterId(OnOff.id),
                 commandName: "toggle",
                 data: {},
             }),
@@ -252,8 +301,8 @@ describe("groupcast against a commissioned controller", () => {
         await MockTime.resolve(
             handler.handleGroupWriteAttribute({
                 nodeId: GROUP_NODE_ID,
-                clusterId: ClusterId(OnOff.Cluster.id),
-                attributeId: AttributeId(OnOff.Cluster.attributes.onTime.id),
+                clusterId: ClusterId(OnOff.id),
+                attributeId: AttributeId(OnOff.attributes.onTime.id),
                 value: 5,
             }),
             { macrotasks: true },

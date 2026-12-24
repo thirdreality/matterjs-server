@@ -15,6 +15,7 @@ import WebSocket from "ws";
 import type { CameraSessionEnded, CameraStreamEvicted } from "../src/camera/cameraTypes.js";
 import type { SessionOwner } from "../src/camera/sessionRegistry.js";
 import { ConfigStorage } from "../src/server/ConfigStorage.js";
+import { ICE_CANDIDATE_FRAMING_BYTES, ICE_CANDIDATES_BYTE_BUDGET } from "../src/server/startingSessionSignalling.js";
 import { WebSocketControllerHandler } from "../src/server/WebSocketControllerHandler.js";
 import type {
     AttributeResponseStatus,
@@ -84,10 +85,13 @@ interface StubCameraStreams {
 interface StubCommandHandlerOverrides {
     handleInvoke?(data: InvokeRequest): Promise<unknown>;
     handleWriteAttribute?(data: unknown): Promise<AttributeResponseStatus[]>;
+    handleWriteAtomicAttribute?(data: unknown): Promise<AttributeResponseStatus>;
     handleBatchedInvoke?(data: BatchedInvokeRequest): Promise<BatchedInvokeResult>;
     handleGroupWriteAttribute?(data: unknown): Promise<void>;
     handleGroupInvoke?(data: unknown): Promise<void>;
+    setFabricLabel?(label: string): Promise<{ pushed: Promise<void> }>;
     removeTrackedWebRtcSession?(webRtcSessionId: number, nodeId: bigint, endpointId: number): Promise<void>;
+    abandonWebRtcSession?(webRtcSessionId: number, nodeId: bigint, endpointId: number): Promise<void>;
     invokeWebRtcProviderCommand?(args: {
         commandName: string;
         fields: Record<string, unknown>;
@@ -145,8 +149,6 @@ async function answerTo(h: TestHarness, frame: Record<string, unknown>): Promise
     }
 }
 
-type AnswerOutcome = { ok: true; frame: WireFrame } | { ok: false; error: Error };
-
 interface WireFrame {
     event?: string;
     message_id?: string;
@@ -190,6 +192,9 @@ function makeStubController(
         handleWriteAttribute:
             commandHandler?.handleWriteAttribute ??
             (async () => [{ endpointId: 1, clusterId: 6, attributeId: 0, status: 0 }]),
+        handleWriteAtomicAttribute:
+            commandHandler?.handleWriteAtomicAttribute ??
+            (async () => ({ endpointId: 1, clusterId: 513, attributeId: 80, status: 0 })),
         handleBatchedInvoke:
             commandHandler?.handleBatchedInvoke ??
             (async (data: BatchedInvokeRequest) => data.commands.map(() => ({ status: Status.Success }))),
@@ -204,6 +209,7 @@ function makeStubController(
                 throw new Error("no groupcast invoke stubbed");
             }),
         removeTrackedWebRtcSession: commandHandler?.removeTrackedWebRtcSession ?? (async () => {}),
+        abandonWebRtcSession: commandHandler?.abandonWebRtcSession ?? (async () => {}),
         invokeWebRtcProviderCommand:
             commandHandler?.invokeWebRtcProviderCommand ??
             (async () => {
@@ -235,9 +241,7 @@ function makeStubController(
             return [];
         },
         async initializeNodes() {},
-        async setFabricLabel() {
-            return { pushed: Promise.resolve() };
-        },
+        setFabricLabel: commandHandler?.setFabricLabel ?? (async () => ({ pushed: Promise.resolve() })),
         getFabricLabel(): string | undefined {
             return undefined;
         },
@@ -656,88 +660,283 @@ describe("WebSocket Credentials API", () => {
     });
 
     /**
-     * Drive a command that reaches the camera, hold it there, and emit the answer the camera sends
-     * while it is still in flight. Returns the order the client saw the frames in and the response.
+     * A raw-route `ProvideOffer` whose camera stops after the session got its id, until `proceed`. Issuing the id
+     * ends a lost managed session that had it (`camera_restarted`), as the camera manager does after a reboot.
      */
-    async function webRtcAnswerDuring(
-        command: string,
-        args: unknown,
-        harnessFor: (reached: () => void, answered: Promise<void>) => Promise<TestHarness>,
-    ): Promise<{ order: string[]; response: WireFrame }> {
-        let reachedDevice: () => void = () => {};
-        const atDevice = new Promise<void>(resolve => {
-            reachedDevice = resolve;
+    async function rawRouteHarness(outcome: "succeeds" | "fails" | "re-offer") {
+        let reached = () => {};
+        const atCamera = new Promise<void>(resolve => {
+            reached = resolve;
         });
-        let releaseDevice: () => void = () => {};
-        const deviceAnswered = new Promise<void>(resolve => {
-            releaseDevice = resolve;
+        let proceed = () => {};
+        const proceeding = new Promise<void>(resolve => {
+            proceed = resolve;
         });
-        const h = await harnessFor(() => reachedDevice(), deviceAnswered);
+        const sessionEnded = new Observable<[CameraSessionEnded]>();
+        const h = await createHarness(
+            {
+                async releaseConnection() {},
+                events: { sessionEnded, streamEvicted: new Observable<[CameraStreamEvicted]>() },
+                sessionIdIssued(nodeId, endpointId, webRtcSessionId) {
+                    sessionEnded.emit({
+                        nodeId: NodeId(nodeId),
+                        endpointId: EndpointNumber(endpointId),
+                        webRtcSessionId,
+                        cause: "camera_restarted",
+                    });
+                },
+            },
+            {
+                async invokeWebRtcProviderCommand(args) {
+                    if (outcome !== "re-offer") args.sessionEstablishing?.(1);
+                    reached();
+                    await proceeding;
+                    if (outcome === "fails") throw new Error("the camera's session could not be tracked");
+                    return { webRtcSessionId: 1 };
+                },
+            },
+        );
+        return { h, atCamera, proceed };
+    }
+
+    function eventTypeOf(data: unknown): string {
+        return typeof data === "object" && data !== null && "event_type" in data ? String(data.event_type) : "";
+    }
+
+    function rawRouteOrder(ws: WebSocket): string[] {
+        const order = new Array<string>();
+        ws.on("message", raw => {
+            const msg: WireFrame = JSON.parse(raw.toString());
+            if (msg.event === "webrtc_callback") order.push(eventTypeOf(msg.data));
+            else if (msg.event === "camera_session_ended") order.push("camera_session_ended");
+            else if (msg.message_id === "raw-offer") order.push(msg.error_code === undefined ? "response" : "error");
+        });
+        return order;
+    }
+
+    /** Any `camera_*` command opts the connection in to `camera_session_ended`; the stub's refusal does not matter. */
+    async function optInToCameraEvents(h: TestHarness, ws: WebSocket): Promise<void> {
+        await h.sendOn(ws, "camera_get_capabilities", { node_id: 1, endpoint_id: 1 }).catch(() => undefined);
+    }
+
+    function sendRawOffer(ws: WebSocket): void {
+        ws.send(
+            JSON.stringify({
+                message_id: "raw-offer",
+                command: "send_webrtc_provider_command",
+                args: {
+                    node_id: 1,
+                    endpoint_id: 1,
+                    command_name: "ProvideOffer",
+                    payload: { webRtcSessionId: null, sdp: "v=0" },
+                },
+            }),
+        );
+    }
+
+    function rawCallback(eventType: string) {
+        return { webrtc_session_id: 1, node_id: 1, endpoint_id: 1, event_type: eventType, data: null };
+    }
+
+    async function settleFrames(): Promise<void> {
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+
+    it("sends a new raw-route session's webrtc_callback after the send_webrtc_provider_command response", async () => {
+        const { h, atCamera, proceed } = await rawRouteHarness("succeeds");
         try {
             const ws = await h.openClient();
-            const order = new Array<string>();
-            const callback = nextFrame(ws, "webrtc_callback", msg => msg.event === "webrtc_callback").then(msg => {
-                order.push("webrtc_callback");
-                return msg;
-            });
-            // Settled, not awaited: the callback assertion below can throw first and orphan this rejection.
-            const answer = nextFrame(ws, "response", msg => msg.message_id === "req-in-flight")
-                .then(msg => {
-                    order.push("response");
-                    return msg;
-                })
-                .then<AnswerOutcome, AnswerOutcome>(
-                    frame => ({ ok: true, frame }),
-                    error => ({ ok: false, error: error as Error }),
-                );
+            try {
+                const order = rawRouteOrder(ws);
+                sendRawOffer(ws);
+                await atCamera;
+                h.emitWebRtcCallback(rawCallback("answer"));
+                await settleFrames();
+                expect(order).to.deep.equal([]);
 
-            ws.send(JSON.stringify({ message_id: "req-in-flight", command, args }));
-            await atDevice;
-            h.emitWebRtcCallback({
-                webrtc_session_id: 1,
-                node_id: 1,
-                endpoint_id: 1,
-                event_type: "answer",
-                data: null,
-            });
-            await callback;
-
-            releaseDevice();
-            const outcome = await answer;
-            if (!outcome.ok) throw outcome.error;
-            ws.close();
-            return { order, response: outcome.frame };
+                proceed();
+                await settleFrames();
+                expect(order).to.deep.equal(["response", "answer"]);
+            } finally {
+                ws.close();
+            }
         } finally {
-            // Also released here, or a missing callback leaves the command parked and the harness unable to close.
-            releaseDevice();
+            proceed();
+            await h.close();
+        }
+    });
+
+    it("drops a raw-route session's held webrtc_callback with an error response and holds nothing afterwards", async () => {
+        const { h, atCamera, proceed } = await rawRouteHarness("fails");
+        try {
+            const ws = await h.openClient();
+            try {
+                const order = rawRouteOrder(ws);
+                sendRawOffer(ws);
+                await atCamera;
+                h.emitWebRtcCallback(rawCallback("end"));
+                proceed();
+                await settleFrames();
+                expect(order).to.deep.equal(["error"]);
+
+                h.emitWebRtcCallback(rawCallback("answer"));
+                await settleFrames();
+                expect(order).to.deep.equal(["error", "answer"]);
+            } finally {
+                ws.close();
+            }
+        } finally {
+            proceed();
+            await h.close();
+        }
+    });
+
+    it("holds a raw-route session's webrtc_callback only on the connection that sent the offer", async () => {
+        const { h, atCamera, proceed } = await rawRouteHarness("succeeds");
+        try {
+            const sender = await h.openClient();
+            const other = await h.openClient();
+            try {
+                const senderOrder = rawRouteOrder(sender);
+                const otherOrder = rawRouteOrder(other);
+                await h
+                    .sendOn(other, "send_webrtc_provider_command", {
+                        node_id: 1,
+                        endpoint_id: 1,
+                        command_name: "ProvideIceCandidates",
+                        payload: { webRtcSessionId: 9, iceCandidates: [] },
+                    })
+                    .catch(() => undefined);
+                sendRawOffer(sender);
+                await atCamera;
+                h.emitWebRtcCallback(rawCallback("answer"));
+                await settleFrames();
+                expect(senderOrder).to.deep.equal([]);
+                expect(otherOrder).to.deep.equal(["answer"]);
+
+                proceed();
+                await settleFrames();
+                expect(senderOrder).to.deep.equal(["response", "answer"]);
+            } finally {
+                sender.close();
+                other.close();
+            }
+        } finally {
+            proceed();
+            await h.close();
+        }
+    });
+
+    it("holds nothing for a raw-route re-offer", async () => {
+        const { h, atCamera, proceed } = await rawRouteHarness("re-offer");
+        try {
+            const ws = await h.openClient();
+            try {
+                const order = rawRouteOrder(ws);
+                sendRawOffer(ws);
+                await atCamera;
+                h.emitWebRtcCallback(rawCallback("answer"));
+                await settleFrames();
+                expect(order).to.deep.equal(["answer"]);
+            } finally {
+                ws.close();
+            }
+        } finally {
+            proceed();
+            await h.close();
+        }
+    });
+
+    it("does not hold the end of a lost managed session whose id a raw-route offer got", async () => {
+        const { h, atCamera, proceed } = await rawRouteHarness("fails");
+        try {
+            const ws = await h.openClient();
+            try {
+                await optInToCameraEvents(h, ws);
+                const order = rawRouteOrder(ws);
+                sendRawOffer(ws);
+                await atCamera;
+                await settleFrames();
+                expect(order).to.deep.equal(["camera_session_ended"]);
+
+                proceed();
+                await settleFrames();
+                expect(order).to.deep.equal(["camera_session_ended", "error"]);
+            } finally {
+                ws.close();
+            }
+        } finally {
+            proceed();
+            await h.close();
+        }
+    });
+
+    /** A raw-route `ProvideOffer` whose response the server cannot convert; records the cleanup it causes. */
+    async function unconvertibleOfferHarness(opensSession: boolean, endSession: "ends" | "not-found" | "fails") {
+        const cleanup = new Array<string>();
+        const h = await createHarness(
+            { async releaseConnection() {}, sessionIdIssued() {} },
+            {
+                async invokeWebRtcProviderCommand(args) {
+                    if (opensSession) args.sessionEstablishing?.(7);
+                    return {
+                        get webRtcSessionId(): number {
+                            throw new Error("unreadable response");
+                        },
+                    };
+                },
+                async handleInvoke(request) {
+                    cleanup.push(`${request.commandName} ${toBigIntAwareJson(request.data)}`);
+                    if (endSession === "not-found") throw new StatusResponseError("no such session", Status.NotFound);
+                    if (endSession === "fails") throw new Error("camera unreachable");
+                    return null;
+                },
+                async abandonWebRtcSession(webRtcSessionId) {
+                    cleanup.push(`abandon ${webRtcSessionId}`);
+                },
+            },
+        );
+        try {
+            const outcome = await h
+                .handle("send_webrtc_provider_command", {
+                    node_id: 1,
+                    endpoint_id: 1,
+                    command_name: "ProvideOffer",
+                    payload: { webRtcSessionId: opensSession ? null : 7, sdp: "v=0" },
+                })
+                .then(
+                    () => "resolved",
+                    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+                );
+            return { outcome, cleanup };
+        } finally {
             await h.close();
         }
     }
 
-    it("delivers a webrtc_callback emitted while send_webrtc_provider_command is still in flight", async () => {
-        // On the raw provider route the session is tracked before ProvideOffer returns.
-        const { order, response } = await webRtcAnswerDuring(
-            "send_webrtc_provider_command",
-            {
-                node_id: 1,
-                endpoint_id: 1,
-                command_name: "ProvideOffer",
-                payload: { webRtcSessionId: null, sdp: "v=0" },
-            },
-            (reached, answered) =>
-                createHarness(undefined, {
-                    async invokeWebRtcProviderCommand() {
-                        reached();
-                        await answered;
-                        return { webRtcSessionId: 1 };
-                    },
-                }),
-        );
-
-        expect(order).to.deep.equal(["webrtc_callback", "response"]);
-        expect(response.error_code).to.equal(undefined);
+    it("ends a new raw-route session whose response cannot be converted and answers with the conversion error", async () => {
+        const { outcome, cleanup } = await unconvertibleOfferHarness(true, "ends");
+        expect(outcome).to.match(/unreadable response/);
+        expect(cleanup).to.deep.equal(['endSession {"webRtcSessionId":7,"reason":8}']);
     });
 
+    it("abandons that session when its EndSession fails, and still answers with the conversion error", async () => {
+        const { outcome, cleanup } = await unconvertibleOfferHarness(true, "fails");
+        expect(outcome).to.match(/unreadable response/);
+        expect(cleanup).to.deep.equal(['endSession {"webRtcSessionId":7,"reason":8}', "abandon 7"]);
+    });
+
+    it("does not abandon that session when the camera answers its EndSession with NOT_FOUND", async () => {
+        const { outcome, cleanup } = await unconvertibleOfferHarness(true, "not-found");
+        expect(outcome).to.match(/unreadable response/);
+        expect(cleanup).to.deep.equal(['endSession {"webRtcSessionId":7,"reason":8}']);
+    });
+
+    it("ends nothing when a raw-route re-offer's response cannot be converted", async () => {
+        const { outcome, cleanup } = await unconvertibleOfferHarness(false, "ends");
+        expect(outcome).to.match(/unreadable response/);
+        expect(cleanup).to.deep.equal([]);
+    });
     it("hands send_webrtc_provider_command's payload down as cluster-shaped fields", async () => {
         let fields: Record<string, unknown> | undefined;
         await h.close();
@@ -852,6 +1051,131 @@ describe("WebSocket Credentials API", () => {
             },
         });
         expect(result).to.equal(null);
+    });
+
+    it("splits candidates for an open session into invokes that each fit the byte budget, in order", async () => {
+        const sent = new Array<unknown[]>();
+        await h.close();
+        h = await createHarness(undefined, {
+            async invokeWebRtcSignallingCommand(args) {
+                const { iceCandidates } = args.fields;
+                sent.push(Array.isArray(iceCandidates) ? iceCandidates : []);
+            },
+        });
+        const iceCandidates = Array.from({ length: 12 }, (_, index) => ({
+            candidate: `candidate:${index}`.padEnd(150, "x"),
+            sdpMid: "0",
+            sdpMLineIndex: 0,
+        }));
+        await h.handle("camera_provide_ice_candidates", {
+            node_id: 1,
+            endpoint_id: 1,
+            webrtc_session_id: 4,
+            ice_candidates: iceCandidates,
+        });
+        expect(sent.length).to.be.greaterThan(1);
+        for (const send of sent) {
+            // Each entry costs its framing plus its candidate and sdpMid bytes.
+            expect(send.length * (ICE_CANDIDATE_FRAMING_BYTES + 151)).to.be.at.most(ICE_CANDIDATES_BYTE_BUDGET);
+        }
+        expect(sent.flat()).to.deep.equal(
+            iceCandidates.map(({ candidate, sdpMid, sdpMLineIndex }) => ({
+                candidate,
+                sdpMid,
+                sdpmLineIndex: sdpMLineIndex,
+            })),
+        );
+    });
+
+    describe("candidates for an open session named by client_session_key", () => {
+        const KEY = "open-1";
+        const iceCandidates = Array.from({ length: 12 }, (_, index) => ({
+            candidate: `candidate:${index}`.padEnd(150, "x"),
+            sdpMid: "0",
+            sdpMLineIndex: 0,
+        }));
+
+        async function openSession(invoke: (sendIndex: number) => void | Promise<void>) {
+            let trackedId: number | undefined = 4;
+            const sends = new Array<number>();
+            const order = new Array<string>();
+            await h.close();
+            h = await createHarness(
+                {
+                    async releaseConnection() {},
+                    clientSessionId: (_nodeId, _endpointId, _connectionId, clientSessionKey) =>
+                        clientSessionKey === KEY ? trackedId : undefined,
+                },
+                {
+                    async invokeWebRtcSignallingCommand(args) {
+                        const { iceCandidates: carried } = args.fields;
+                        const list = Array.isArray(carried) ? carried : [];
+                        sends.push(list.length);
+                        for (const entry of list) {
+                            order.push(
+                                typeof entry === "object" && entry !== null && "candidate" in entry
+                                    ? String(entry.candidate)
+                                    : "",
+                            );
+                        }
+                        await invoke(sends.length - 1);
+                    },
+                },
+            );
+            const provide = (list: ReadonlyArray<unknown> = iceCandidates) =>
+                h.handle("camera_provide_ice_candidates", {
+                    node_id: 1,
+                    endpoint_id: 1,
+                    client_session_key: KEY,
+                    ice_candidates: list,
+                });
+            return { sends, order, provide, endSession: () => (trackedId = undefined) };
+        }
+
+        it("sends a later command's candidates after every invoke of an earlier one", async () => {
+            let openGate = () => {};
+            const gate = new Promise<void>(resolve => {
+                openGate = resolve;
+            });
+            const session = await openSession(async index => {
+                if (index === 0) await gate;
+            });
+            const first = session.provide();
+            const later = session.provide([{ candidate: "late", sdpMid: "0", sdpMLineIndex: 0 }]);
+            await new Promise(resolve => setTimeout(resolve, 10));
+            openGate();
+            await Promise.all([first, later]);
+            expect(session.order.at(-1)).to.equal("late");
+            expect(session.order).to.have.length(iceCandidates.length + 1);
+        });
+
+        it("splits them into several invokes, every candidate once", async () => {
+            const { sends, provide } = await openSession(() => {});
+            await provide();
+            expect(sends.length).to.be.greaterThan(1);
+            expect(sends.reduce((sum, count) => sum + count, 0)).to.equal(iceCandidates.length);
+        });
+
+        it("tries every invoke after a refused one and answers the first refusal", async () => {
+            const { sends, provide } = await openSession(index => {
+                if (index === 0) throw new Error("first refused");
+            });
+            const thrown = await provide().catch(error => error);
+            expect(thrown).to.be.instanceOf(Error);
+            expect(String(thrown)).to.contain("first refused");
+            expect(sends.reduce((sum, count) => sum + count, 0)).to.equal(iceCandidates.length);
+        });
+
+        it("sends no further invoke once the key no longer names the session", async () => {
+            let ended = () => {};
+            const session = await openSession(index => {
+                if (index === 0) ended();
+            });
+            ended = session.endSession;
+            const thrown = await session.provide().catch(error => error);
+            expect(session.sends).to.have.length(1);
+            expect(String(thrown)).to.contain(`client_session_key "${KEY}" names no session`);
+        });
     });
 
     it("names the camera command a signalling refusal is about", async () => {
@@ -1014,12 +1338,12 @@ describe("WebSocket Credentials API", () => {
         expect(def?.extPanId).to.equal(def?.extPanId?.toUpperCase());
     });
 
-    it("server_info reports schema 14 / min 11", async () => {
+    it("server_info reports schema 15 / min 11", async () => {
         const info = await h.handle<{ schema_version: number; min_supported_schema_version: number }>(
             "server_info",
             {},
         );
-        expect(info.schema_version).to.equal(14);
+        expect(info.schema_version).to.equal(15);
         expect(info.min_supported_schema_version).to.equal(11);
     });
 
@@ -1248,6 +1572,25 @@ describe("WebSocket set_default_fabric_label ownership", () => {
         } finally {
             other.close();
         }
+    });
+
+    it("cuts a label over 32 UTF-8 bytes before applying and storing it", async () => {
+        await h.close();
+        const applied = new Array<string>();
+        h = await createHarness(undefined, {
+            async setFabricLabel(label) {
+                applied.push(label);
+                return { pushed: Promise.resolve() };
+            },
+        });
+        // 32 characters, 34 bytes: each "ü" is two bytes in UTF-8, and the last one would be split at byte 32.
+        const label = "Küchenlicht Erdgeschoss West Süd";
+        expect(label.length).to.equal(32);
+
+        await h.handle("set_default_fabric_label", { label });
+
+        expect(applied).to.deep.equal(["Küchenlicht Erdgeschoss West S"]);
+        expect(h.config.fabricLabel).to.equal("Küchenlicht Erdgeschoss West S");
     });
 
     it("the CLI pin overrides connection ownership", async () => {
@@ -2575,6 +2918,7 @@ describe("node id classes on the generic node-targeted commands", () => {
         ["ping_node", {}],
         ["get_node", {}],
         ["set_acl_entry", { entry: {} }],
+        ["write_atomic_attribute", { attribute_path: "1/513/80", value: [], data_version: 7 }],
     ];
 
     /** The two routes matter.js can carry to a group; they refuse the rest of the classes. */
@@ -3345,6 +3689,256 @@ describe("groupcast on the generic commands", () => {
             await h.close();
         }
     });
+});
+
+describe("write_atomic_attribute", () => {
+    const PRESETS = "1/513/80";
+
+    async function answerFor(h: TestHarness, args: Record<string, unknown>, tag: string): Promise<WireFrame> {
+        return answerToFrameText(
+            h,
+            tag,
+            toBigIntAwareJson({
+                message_id: tag,
+                command: "write_atomic_attribute",
+                args: { node_id: 1, data_version: 7, ...args },
+            }),
+        );
+    }
+
+    function refusingHarness() {
+        return createHarness(undefined, {
+            handleWriteAtomicAttribute: async () => {
+                throw new Error("atomic write must not be reached");
+            },
+        });
+    }
+
+    it("passes the request on and answers the node's status as one entry", async () => {
+        const writes = new Array<unknown>();
+        const h = await createHarness(undefined, {
+            handleWriteAtomicAttribute: async data => {
+                writes.push(data);
+                return { endpointId: 1, clusterId: 513, attributeId: 80, status: 0x87, clusterStatus: 2 };
+            },
+        });
+        try {
+            const answer = await answerFor(
+                h,
+                {
+                    attribute_path: PRESETS,
+                    value: [],
+                    ignore_data_version_mismatch: true,
+                    atomic_timeout_ms: 8000,
+                },
+                "atomic-write",
+            );
+            expect(answer.error_code).to.equal(undefined);
+            expect(answer.result).to.deep.equal([
+                { Path: { EndpointId: 1, ClusterId: 513, AttributeId: 80 }, Status: 0x87, ClusterStatus: 2 },
+            ]);
+            expect(writes).to.deep.equal([
+                {
+                    nodeId: 1n,
+                    endpointId: 1,
+                    clusterId: 513,
+                    attributeId: 80,
+                    value: [],
+                    dataVersion: 7,
+                    ignoreDataVersionMismatch: true,
+                    timedInteractionTimeoutMs: undefined,
+                    atomicTimeoutMs: 8000,
+                },
+            ]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    for (const [label, timeouts] of [
+        ["leaves them out", {}],
+        ["states them as null", { timed_request_timeout_ms: null, atomic_timeout_ms: null }],
+        ["states a timed request timeout of 0 with a data version", { timed_request_timeout_ms: 0 }],
+    ] as const) {
+        it(`leaves both timeouts to the handler when the request ${label}`, async () => {
+            const writes = new Array<unknown>();
+            const h = await createHarness(undefined, {
+                handleWriteAtomicAttribute: async data => {
+                    writes.push(data);
+                    return { endpointId: 1, clusterId: 513, attributeId: 80, status: 0 };
+                },
+            });
+            try {
+                const answer = await answerFor(
+                    h,
+                    { attribute_path: PRESETS, value: [], ...timeouts },
+                    `atomic-write-defaults-${label}`,
+                );
+                expect(answer.error_code).to.equal(undefined);
+                expect(writes).to.have.length(1);
+                expect(writes[0]).to.include({
+                    ignoreDataVersionMismatch: false,
+                    timedInteractionTimeoutMs: undefined,
+                    atomicTimeoutMs: undefined,
+                });
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    it("refuses an attribute without the Atomic quality and points to write_attribute", async () => {
+        const h = await refusingHarness();
+        try {
+            const answer = await answerFor(h, { attribute_path: "1/6/16385", value: 5 }, "atomic-write-plain");
+            expect(answer.error_code).to.equal(8);
+            expect(answer.details).to.contain("write_attribute");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("refuses an attribute the model does not know", async () => {
+        const h = await refusingHarness();
+        try {
+            const answer = await answerFor(h, { attribute_path: "1/513/65000", value: 5 }, "atomic-write-unknown");
+            expect(answer.error_code).to.equal(8);
+            expect(answer.details).to.contain("unknown");
+        } finally {
+            await h.close();
+        }
+    });
+
+    for (const path of ["*/513/80", "65535/513/80", "1/*/80", "1/513/*", "1x/513/80", "1/513"]) {
+        it(`refuses the path ${JSON.stringify(path)}`, async () => {
+            const h = await refusingHarness();
+            try {
+                const answer = await answerFor(h, { attribute_path: path, value: [] }, `atomic-write-path-${path}`);
+                expect(answer.error_code).to.equal(8);
+                expect(answer.details).to.contain("attribute_path");
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    for (const [flag, stated] of [
+        ["ignore_data_version_mismatch", 1],
+        ["ignore_data_version_mismatch", "true"],
+        ["skip_data_version_check", 1],
+        ["skip_data_version_check", "true"],
+    ] as const) {
+        it(`refuses ${flag} ${JSON.stringify(stated)}`, async () => {
+            const h = await refusingHarness();
+            try {
+                const answer = await answerFor(
+                    h,
+                    { attribute_path: PRESETS, value: [], [flag]: stated },
+                    `atomic-write-${flag}-${String(stated)}`,
+                );
+                expect(answer.error_code).to.equal(8);
+                expect(answer.details).to.contain(flag);
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    for (const [label, dataVersion] of [
+        ["left out", undefined],
+        ["null", null],
+    ] as const) {
+        it(`passes skip_data_version_check on with data_version ${label} as a timed write without a version check`, async () => {
+            const writes = new Array<unknown>();
+            const h = await createHarness(undefined, {
+                handleWriteAtomicAttribute: async ({ dataVersion, timedInteractionTimeoutMs }) => {
+                    writes.push({ dataVersion, timedInteractionTimeoutMs });
+                    return { endpointId: 1, clusterId: 513, attributeId: 80, status: 0 };
+                },
+            });
+            try {
+                const answer = await answerFor(
+                    h,
+                    {
+                        attribute_path: PRESETS,
+                        value: [],
+                        data_version: dataVersion,
+                        skip_data_version_check: true,
+                        timed_request_timeout_ms: 2000,
+                    },
+                    `atomic-write-unversioned-${label}`,
+                );
+                expect(answer.error_code).to.equal(undefined);
+                expect(writes).to.deep.equal([{ dataVersion: undefined, timedInteractionTimeoutMs: 2000 }]);
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    it("refuses a timed write with a data version", async () => {
+        const h = await refusingHarness();
+        try {
+            const answer = await answerFor(
+                h,
+                { attribute_path: PRESETS, value: [], timed_request_timeout_ms: 2000 },
+                "atomic-write-timed-versioned",
+            );
+            expect(answer.error_code).to.equal(8);
+            expect(answer.details).to.contain("timed write");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("refuses skip_data_version_check together with a data_version", async () => {
+        const h = await refusingHarness();
+        try {
+            const answer = await answerFor(
+                h,
+                { attribute_path: PRESETS, value: [], skip_data_version_check: true },
+                "atomic-write-skip-and-version",
+            );
+            expect(answer.error_code).to.equal(8);
+            expect(answer.details).to.contain("not both");
+        } finally {
+            await h.close();
+        }
+    });
+
+    for (const stated of [undefined, null, -1, 1.5, "7", 0x1_0000_0000]) {
+        it(`refuses data_version ${JSON.stringify(stated) ?? "left out"}`, async () => {
+            const h = await refusingHarness();
+            try {
+                const answer = await answerFor(
+                    h,
+                    { attribute_path: PRESETS, value: [], data_version: stated },
+                    `atomic-write-data-version-${String(stated)}`,
+                );
+                expect(answer.error_code).to.equal(8);
+                expect(answer.details).to.contain("data_version");
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    for (const stated of [0, -1, 1.5, "5000", 65_536]) {
+        it(`refuses atomic_timeout_ms ${JSON.stringify(stated)}`, async () => {
+            const h = await refusingHarness();
+            try {
+                const answer = await answerFor(
+                    h,
+                    { attribute_path: PRESETS, value: [], atomic_timeout_ms: stated },
+                    `atomic-write-timeout-${String(stated)}`,
+                );
+                expect(answer.error_code).to.equal(8);
+                expect(answer.details).to.contain("atomic_timeout_ms");
+            } finally {
+                await h.close();
+            }
+        });
+    }
 });
 
 describe("WebSocket client_session_key", () => {

@@ -146,13 +146,20 @@ class FakePeerConnection {
         }
     }
 
-    /** When set, setRemoteDescription stays pending until close(), which rejects it like a browser does. */
+    /**
+     * When set, setRemoteDescription stays pending until {@link applyHeldRemoteDescriptions}, or until close(),
+     * which rejects it like a browser does.
+     */
     holdRemoteDescription = false;
-    #pendingRemote = new Array<(err: Error) => void>();
+    #pendingRemote = new Array<{ resolve: () => void; reject: (err: Error) => void }>();
+
+    applyHeldRemoteDescriptions() {
+        for (const { resolve } of this.#pendingRemote.splice(0)) resolve();
+    }
 
     async setRemoteDescription(description: FakeDescription) {
         if (this.holdRemoteDescription) {
-            await new Promise<void>((_resolve, reject) => this.#pendingRemote.push(reject));
+            await new Promise<void>((resolve, reject) => this.#pendingRemote.push({ resolve, reject }));
         }
         this.remoteDescription = description;
         this.signalingState = description.type === "offer" ? "have-remote-offer" : "stable";
@@ -160,12 +167,13 @@ class FakePeerConnection {
     }
 
     async addIceCandidate(candidate: FakeCandidate) {
+        if (this.remoteDescription === null) throw new Error("InvalidStateError: no remote description");
         this.addedCandidates.push(candidate);
     }
 
     close() {
         this.closed = true;
-        for (const reject of this.#pendingRemote.splice(0)) reject(new Error("InvalidStateError: closed"));
+        for (const { reject } of this.#pendingRemote.splice(0)) reject(new Error("InvalidStateError: closed"));
     }
 }
 
@@ -548,6 +556,136 @@ describe("WebRtcStreamView", () => {
             expect(fake.calls[2].args.ice_candidates).to.deep.equal([late]);
         });
 
+        it("sends the candidates found while a send is unanswered together in the next command", async () => {
+            let answerSend = (): void => {};
+            const fake = fakeClient({
+                camera_start_stream: () => startResult(),
+                camera_provide_ice_candidates: () =>
+                    new Promise<null>(resolve => {
+                        answerSend = () => resolve(null);
+                    }),
+            });
+            const view = createView(fake.client);
+            await view.start();
+            const candidates = [1, 2, 3].map(n => ({ candidate: `candidate:${n}`, sdpMid: "0", sdpMLineIndex: 0 }));
+
+            for (const candidate of candidates) lastPeer().onicecandidate?.({ candidate });
+            await settle();
+            expect(fake.calls.slice(1).map(call => call.args.ice_candidates)).to.deep.equal([[candidates[0]]]);
+
+            answerSend();
+            await settle();
+            expect(fake.calls.slice(1).map(call => call.args.ice_candidates)).to.deep.equal([
+                [candidates[0]],
+                [candidates[1], candidates[2]],
+            ]);
+        });
+
+        it("sends the candidates held behind a failed send", async () => {
+            let failSend = (): void => {};
+            let sends = 0;
+            const fake = fakeClient({
+                camera_start_stream: () => startResult(),
+                camera_provide_ice_candidates: () => {
+                    sends++;
+                    if (sends > 1) return null;
+                    return new Promise<null>((_, reject) => {
+                        failSend = () => reject(new Error("send failed"));
+                    });
+                },
+            });
+            const view = createView(fake.client);
+            await view.start();
+            const [first, second] = [1, 2].map(n => ({ candidate: `candidate:${n}`, sdpMid: "0", sdpMLineIndex: 0 }));
+
+            lastPeer().onicecandidate?.({ candidate: first });
+            lastPeer().onicecandidate?.({ candidate: second });
+            failSend();
+            await settle();
+
+            expect(fake.calls.slice(1).map(call => call.args.ice_candidates)).to.deep.equal([[first], [second]]);
+        });
+
+        it("does not send held candidates once the attempt is stopped", async () => {
+            let answerSend = (): void => {};
+            const fake = fakeClient({
+                camera_start_stream: () => startResult(),
+                camera_provide_ice_candidates: () =>
+                    new Promise<null>(resolve => {
+                        answerSend = () => resolve(null);
+                    }),
+            });
+            const view = createView(fake.client);
+            await view.start();
+            const [first, second] = [1, 2].map(n => ({ candidate: `candidate:${n}`, sdpMid: "0", sdpMLineIndex: 0 }));
+            const pc = lastPeer();
+
+            pc.onicecandidate?.({ candidate: first });
+            pc.onicecandidate?.({ candidate: second });
+            await view.stop();
+            answerSend();
+            await settle();
+
+            const sent = fake.calls.filter(call => call.command === "camera_provide_ice_candidates");
+            expect(sent.map(call => call.args.ice_candidates)).to.deep.equal([[first]]);
+        });
+
+        it("sends nothing for the null event that ends gathering", async () => {
+            const fake = fakeClient({ camera_start_stream: () => startResult() });
+            const view = createView(fake.client);
+            await view.start();
+
+            lastPeer().onicecandidate?.({ candidate: null });
+            await settle();
+
+            expect(fake.commands()).to.deep.equal(["camera_start_stream"]);
+        });
+
+        it("logs a failed send and frees the sender for the next candidates", async () => {
+            const warnings = new Array<unknown[]>();
+            const warn = console.warn;
+            console.warn = (...args: unknown[]) => warnings.push(args);
+            try {
+                let sends = 0;
+                const fake = fakeClient({
+                    camera_start_stream: () => startResult(),
+                    camera_provide_ice_candidates: () => {
+                        if (++sends === 1) throw new Error("send failed");
+                        return null;
+                    },
+                });
+                const view = createView(fake.client);
+                await view.start();
+                const [first, second] = [1, 2].map(n => ({
+                    candidate: `candidate:${n}`,
+                    sdpMid: "0",
+                    sdpMLineIndex: 0,
+                }));
+
+                lastPeer().onicecandidate?.({ candidate: first });
+                await settle();
+                lastPeer().onicecandidate?.({ candidate: second });
+                await settle();
+
+                expect(warnings.map(args => args[0])).to.include("[webrtc-stream-view] sending ICE candidates failed");
+                expect(fake.calls.slice(1).map(call => call.args.ice_candidates)).to.deep.equal([[first], [second]]);
+            } finally {
+                console.warn = warn;
+            }
+        });
+
+        it("sends the empty candidate that ends gathering for an m-line", async () => {
+            const fake = fakeClient({ camera_start_stream: () => startResult() });
+            const view = createView(fake.client);
+            await view.start();
+            const endOfCandidates = { candidate: "", sdpMid: "0", sdpMLineIndex: 0 };
+
+            lastPeer().onicecandidate?.({ candidate: endOfCandidates });
+            await settle();
+
+            expect(fake.calls.at(-1)?.args.ice_candidates).to.deep.equal([endOfCandidates]);
+        });
+
         it("names the session with a client_session_key on camera_start_stream", async () => {
             const fake = fakeClient({ camera_start_stream: () => startResult() });
             const view = createView(fake.client);
@@ -608,23 +746,68 @@ describe("WebRtcStreamView", () => {
             expect(fake.commands()).to.deep.equal(["camera_start_stream"]);
         });
 
-        it("adds the camera's ICE candidates to the peer connection", async () => {
-            const fake = fakeClient({ camera_start_stream: () => startResult() });
-            const view = createView(fake.client);
-            await view.start();
-            const candidate = { candidate: "candidate:9", sdpMid: "0", sdpMLineIndex: 0 };
-
-            fake.emitWebRtc({
-                event_type: "ice_candidates",
+        function iceEvent(candidate: FakeCandidate) {
+            return {
+                event_type: "ice_candidates" as const,
                 webrtc_session_id: SESSION_ID,
                 node_id: NODE_ID,
                 endpoint_id: ENDPOINT_ID,
                 fabric_index: 1,
                 data: { ice_candidates: [candidate] },
-            });
+            };
+        }
+
+        it("adds the camera's ICE candidates to the peer connection", async () => {
+            const fake = fakeClient({ camera_start_stream: () => startResult() });
+            const view = createView(fake.client);
+            await view.start();
+            fake.emitWebRtc(answerEvent());
+            await settle();
+            const candidate = { candidate: "candidate:9", sdpMid: "0", sdpMLineIndex: 0 };
+
+            fake.emitWebRtc(iceEvent(candidate));
             await settle();
 
             expect(lastPeer().addedCandidates).to.deep.equal([candidate]);
+        });
+
+        it("keeps the camera's ICE candidates that arrive before its answer and adds them after it", async () => {
+            const fake = fakeClient({ camera_start_stream: () => startResult() });
+            const view = createView(fake.client);
+            await view.start();
+            const early = { candidate: "candidate:1", sdpMid: "0", sdpMLineIndex: 0 };
+            const late = { candidate: "candidate:2", sdpMid: "0", sdpMLineIndex: 0 };
+
+            fake.emitWebRtc(iceEvent(early));
+            await settle();
+            expect(lastPeer().addedCandidates).to.deep.equal([]);
+
+            fake.emitWebRtc(answerEvent());
+            await settle();
+            fake.emitWebRtc(iceEvent(late));
+            await settle();
+
+            expect(lastPeer().addedCandidates).to.deep.equal([early, late]);
+            expect(view.state).to.equal("streaming");
+        });
+
+        it("adds a camera ICE candidate that arrives while its answer is being applied", async () => {
+            const fake = fakeClient({ camera_start_stream: () => startResult() });
+            const view = createView(fake.client);
+            await view.start();
+            const pc = lastPeer();
+            pc.holdRemoteDescription = true;
+            const candidate = { candidate: "candidate:3", sdpMid: "0", sdpMLineIndex: 0 };
+
+            fake.emitWebRtc(answerEvent());
+            await settle();
+            fake.emitWebRtc(iceEvent(candidate));
+            await settle();
+            expect(pc.addedCandidates).to.deep.equal([]);
+
+            pc.applyHeldRemoteDescriptions();
+            await settle();
+            expect(pc.addedCandidates).to.deep.equal([candidate]);
         });
 
         it("answers a camera offer on an established session with camera_provide_answer", async () => {

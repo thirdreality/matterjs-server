@@ -16,7 +16,9 @@ import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators.js";
 import { clientContext } from "../../../client/client-context.js";
 import { handleAsync } from "../../../util/async-handler.js";
+import { errorText } from "../../../util/error-text.js";
 import { fireEvent } from "../../../util/fire_event.js";
+import { onEnter } from "../../../util/on-enter.js";
 import { showAlertDialog } from "../../dialog-box/show-dialog-box.js";
 import "../../ha-svg-icon.js";
 
@@ -167,7 +169,12 @@ export class CommissionNodeWifi extends LitElement {
                           <br />`
                     : nothing
             }
-            <md-outlined-text-field label="Pairing code" .disabled="${this._loading}"> </md-outlined-text-field>
+            <md-outlined-text-field
+                label="Pairing code"
+                .disabled="${this._loading}"
+                @keydown=${onEnter(handleAsync(() => this._commissionNode()))}
+            >
+            </md-outlined-text-field>
             <br />
             <br />
             <md-outlined-button @click=${handleAsync(() => this._commissionNode())} .disabled="${this._loading}"
@@ -190,13 +197,16 @@ export class CommissionNodeWifi extends LitElement {
         try {
             await this.client.setWifiCredentials(ssid, password);
         } catch (err) {
-            showAlertDialog({ title: "Error setting WiFi credentials", text: (err as Error).message });
+            showAlertDialog({ title: "Error setting WiFi credentials", text: errorText(err) });
         } finally {
             this._loading = false;
         }
     }
 
     private async _commissionNode() {
+        if (this._loading) {
+            return;
+        }
         try {
             if (!this._pairingCodeField.value) {
                 showAlertDialog({ title: "Validation error", text: "Pairing code is required" });
@@ -207,7 +217,7 @@ export class CommissionNodeWifi extends LitElement {
             const node = await this.client.commissionWithCode(this._pairingCodeField.value, false, opts);
             fireEvent(this, "node-commissioned", node);
         } catch (err) {
-            showAlertDialog({ title: "Error commissioning node", text: (err as Error).message });
+            showAlertDialog({ title: "Error commissioning node", text: errorText(err) });
         } finally {
             this._loading = false;
         }

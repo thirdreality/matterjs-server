@@ -19,9 +19,12 @@ import {
     chooseEvictionVictim,
     computeAudioEnvelope,
     computeVideoEnvelope,
+    encodersPinned,
+    requestVideoLimits,
     findDegradedVideoStream,
     findReusableVideoStream,
     planBitRateFloor,
+    planFrameRate,
     satisfiesAudioCallerBounds,
     satisfiesVideoCallerBounds,
     videoCallerBounds,
@@ -177,6 +180,305 @@ describe("streamPolicy", () => {
             const area = envelope.maxResolution.width * envelope.maxResolution.height;
             expect(area).to.be.at.most(3600 * 256);
             expect(envelope.maxResolution).to.deep.equal({ width: 1280, height: 720 });
+        });
+
+        describe("a stated max_resolution against the offer's level", () => {
+            const PROFILES_4K = {
+                sensor: { width: 3840, height: 2160 },
+                maxFrameRate: 20,
+                minViewport: { width: 640, height: 360 },
+                rateDistortionPoints: [
+                    { codec: H264, resolution: { width: 640, height: 360 }, minBitRate: 512000 },
+                    { codec: H264, resolution: { width: 1920, height: 1080 }, minBitRate: 1280000 },
+                    { codec: H264, resolution: { width: 3840, height: 2160 }, minBitRate: 5120000 },
+                ],
+                maxNetworkBandwidth: 128000000,
+            };
+
+            it("asks for a stated max_resolution past the offer's level, at the full frame rate", () => {
+                const hints = { maxResolution: { width: 1920, height: 1080 } };
+                const envelope = videoEnvelope({
+                    capabilities: PROFILES_4K,
+                    limits: requestVideoLimits(FIREFOX_LIMITS, hints),
+                    hints,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1920, height: 1080 });
+                expect(envelope.maxFrameRate).to.equal(20);
+                expect(envelope.minBitRate).to.equal(1280000);
+            });
+        });
+
+        describe("requestVideoLimits", () => {
+            const LIMITS = {
+                codec: H264,
+                maxPixels: 3600 * 256,
+                maxPixelsPerSecond: 108000 * 256,
+                maxFrameRate: 60,
+                maxBitRate: 4,
+            };
+
+            it("keeps the offer's limits without a stated max_resolution, or one within them", () => {
+                expect(requestVideoLimits(LIMITS, undefined)).to.equal(LIMITS);
+                expect(requestVideoLimits(LIMITS, { minResolution: { width: 1920, height: 1080 } })).to.equal(LIMITS);
+                expect(requestVideoLimits(LIMITS, { maxResolution: { width: 1280, height: 720 } })).to.equal(LIMITS);
+            });
+
+            it("raises the frame size to the coded stated size and the pixel rate in proportion", () => {
+                // 1920x1080 codes as 1920x1088; level 3.1 decodes 30 fps at its frame size.
+                expect(requestVideoLimits(LIMITS, { maxResolution: { width: 1920, height: 1080 } })).to.deep.equal({
+                    codec: H264,
+                    maxPixels: 1920 * 1088,
+                    maxPixelsPerSecond: 1920 * 1088 * 30,
+                    maxFrameRate: 60,
+                    maxBitRate: 4,
+                });
+            });
+
+            it("keeps an offer that states a frame size of 0", () => {
+                const zero = { ...LIMITS, maxPixels: 0 };
+                expect(requestVideoLimits(zero, { maxResolution: { width: 1920, height: 1080 } })).to.equal(zero);
+            });
+
+            it("raises the frame size of an offer without a pixel rate limit", () => {
+                const { maxPixelsPerSecond: _, ...frameSizeOnly } = LIMITS;
+                expect(
+                    requestVideoLimits(frameSizeOnly, { maxResolution: { width: 1920, height: 1080 } }),
+                ).to.deep.equal({ ...frameSizeOnly, maxPixels: 1920 * 1088 });
+            });
+
+            it("keeps an offer without a frame size limit", () => {
+                const pixelRateOnly = { codec: H264, maxPixelsPerSecond: 1 };
+                expect(requestVideoLimits(pixelRateOnly, { maxResolution: { width: 1920, height: 1080 } })).to.equal(
+                    pixelRateOnly,
+                );
+            });
+        });
+
+        describe("the ceiling before the offer's limits", () => {
+            const SENSOR_4K = { ...CAPABILITIES, sensor: { width: 3840, height: 2160 }, maxFrameRate: 20 };
+
+            const SENSOR_60_FPS = { ...CAPABILITIES, maxFrameRate: 60 };
+
+            function beforeOffer(args: Omit<VideoEnvelopeArgs, "overlays">) {
+                const selection = videoSelection(args);
+                if ("unsatisfiable" in selection) throw new Error(`unsatisfiable: ${selection.field}`);
+                return selection.beforeOffer;
+            }
+
+            it("states the camera's ceiling when H.264 level 3.1 lowers the frame size", () => {
+                const args = {
+                    capabilities: SENSOR_4K,
+                    limits: videoCodecLimits(parseSdpVideoConstraints(OFFER_H264_LEVEL_3_1_ONLY), H264),
+                    hints: undefined,
+                };
+                expect(beforeOffer(args)).to.deep.equal({
+                    maxResolution: { width: 3840, height: 2160 },
+                    maxFrameRate: 20,
+                });
+                const envelope = videoEnvelope(args);
+                expect(envelope.maxResolution).to.deep.equal({ width: 1280, height: 720 });
+                expect(envelope.maxFrameRate).to.equal(20);
+            });
+
+            it("is absent when only the default frame rate cap is below the offer's frame rate", () => {
+                expect(
+                    beforeOffer({
+                        capabilities: SENSOR_60_FPS,
+                        limits: { codec: H264, maxFrameRate: 40 },
+                        hints: undefined,
+                    }),
+                ).to.equal(undefined);
+            });
+
+            it("states the default frame rate cap when the offer's frame rate is below it", () => {
+                expect(
+                    beforeOffer({
+                        capabilities: SENSOR_60_FPS,
+                        limits: { codec: H264, maxFrameRate: 25 },
+                        hints: undefined,
+                    }),
+                ).to.deep.equal({ maxResolution: { width: 2560, height: 1440 }, maxFrameRate: 30 });
+            });
+
+            it("states the caller's ceiling when only the offer's frame rate is lower", () => {
+                expect(
+                    beforeOffer({
+                        capabilities: SENSOR_4K,
+                        limits: { codec: H264, maxFrameRate: 10 },
+                        hints: { maxResolution: { width: 1920, height: 1080 } },
+                    }),
+                ).to.deep.equal({ maxResolution: { width: 1920, height: 1080 }, maxFrameRate: 20 });
+            });
+
+            it("is absent when the caller's ceiling is already within the offer's limits", () => {
+                expect(
+                    beforeOffer({
+                        capabilities: SENSOR_4K,
+                        limits: videoCodecLimits(parseSdpVideoConstraints(OFFER_H264_LEVEL_3_1_ONLY), H264),
+                        hints: { maxResolution: { width: 1280, height: 720 } },
+                    }),
+                ).to.equal(undefined);
+            });
+        });
+
+        describe("the coded frame against the offer's limits", () => {
+            const SENSOR_4_3 = { ...CAPABILITIES, sensor: { width: 2560, height: 1920 } };
+            const SENSOR_1080P = { ...CAPABILITIES, sensor: { width: 1920, height: 1080 } };
+
+            it("lowers a 4:3 frame under H.264 level 3.1 until its macroblocks fit MaxFS", () => {
+                // Area scaling gives 1108x830: 3600 * 256 pixels or less, but 70 x 52 = 3640 macroblocks.
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_4_3,
+                    limits: videoCodecLimits(parseSdpVideoConstraints(OFFER_H264_LEVEL_3_1_ONLY), H264),
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1104, height: 830 });
+            });
+
+            it("lowers a 4:3 frame the same way under a pixel rate that allows one frame a second", () => {
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_4_3,
+                    limits: { codec: H264, maxPixelsPerSecond: 3600 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1104, height: 830 });
+                expect(envelope.maxFrameRate).to.equal(1);
+            });
+
+            it("lowers only the side whose step keeps the larger frame", () => {
+                // 1920x1080 is exactly 8100 * 256 pixels, but H.264 codes 1088 rows: 120 x 68 = 8160 macroblocks.
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_1080P,
+                    limits: { codec: H264, maxPixels: 8100 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1920, height: 1072 });
+            });
+
+            it("takes the step that fits over a step that keeps more pixels but does not fit", () => {
+                // 1922x1086 codes as 121 x 68 = 8228 macroblocks. Lowering the width keeps more pixels but leaves
+                // 120 x 68 = 8160, over 8154; lowering the height leaves 121 x 67 = 8107.
+                const envelope = videoEnvelope({
+                    capabilities: { ...CAPABILITIES, sensor: { width: 1922, height: 1086 } },
+                    limits: { codec: H264, maxPixels: 8154 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1922, height: 1072 });
+            });
+
+            it("lowers the side the caller's minimum leaves room on", () => {
+                // 1904x1080 codes as 119 x 68 = 8092 macroblocks and keeps the minimum height.
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_1080P,
+                    limits: { codec: H264, maxPixels: 8100 * 256 },
+                    hints: { minResolution: { width: 1904, height: 1080 } },
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1904, height: 1080 });
+            });
+
+            it("keeps the caller's minimum over a step that fits at once", () => {
+                // Lowering the height to 1072 fits (121 x 67 = 8107) but breaks the minimum; lowering the width
+                // twice keeps it: 1920 codes as 120 x 68 = 8160, 1904 as 119 x 68 = 8092.
+                const hints = { minResolution: { width: 1900, height: 1080 } };
+                const sensor = { ...CAPABILITIES, sensor: { width: 1922, height: 1080 } };
+                const bySize = videoEnvelope({
+                    capabilities: sensor,
+                    limits: { codec: H264, maxPixels: 8109 * 256 },
+                    hints,
+                });
+                expect(bySize.maxResolution).to.deep.equal({ width: 1904, height: 1080 });
+                const byRate = videoEnvelope({
+                    capabilities: sensor,
+                    limits: { codec: H264, maxPixelsPerSecond: 8109 * 256 },
+                    hints,
+                });
+                expect(byRate.maxResolution).to.deep.equal({ width: 1904, height: 1080 });
+            });
+
+            it("keeps the caller's minimum when the frame size and the pixel rate both bound the frame", () => {
+                // 816x462 codes as 51 x 29 = 1479 macroblocks: within both limits at 1 fps.
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_1080P,
+                    limits: { codec: H264, maxPixels: 8100 * 256, maxPixelsPerSecond: 1485 * 256 },
+                    hints: { minResolution: { width: 816, height: 462 } },
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 816, height: 462 });
+            });
+
+            it("keeps a frame whose coded size fits exactly", () => {
+                const envelope = videoEnvelope({
+                    capabilities: { ...CAPABILITIES, sensor: { width: 1280, height: 720 } },
+                    limits: { codec: H264, maxPixels: 3600 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1280, height: 720 });
+            });
+
+            it("rounds H.265 to 8 samples a side, so 1080 rows fit as they are", () => {
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_1080P,
+                    limits: { codec: H265, maxPixels: 8100 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1920, height: 1080 });
+            });
+
+            it("lowers a 4:3 frame under H.265 until its coded picture fits", () => {
+                // 1108x830 codes as 1112x832 = 925184 samples, over 3600 * 256.
+                const envelope = videoEnvelope({
+                    capabilities: SENSOR_4_3,
+                    limits: { codec: H265, maxPixels: 3600 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1104, height: 830 });
+            });
+
+            it("steps a very wide frame down on its long side only", () => {
+                // 2528x10 after area scaling; the 10 rows code as one macroblock row and cannot be lowered further.
+                // Checks the loop only: H.264's per-side limit of Sqrt(8 * MaxFS) macroblocks is not applied.
+                const envelope = videoEnvelope({
+                    capabilities: { ...CAPABILITIES, minViewport: undefined, sensor: { width: 4000, height: 16 } },
+                    limits: { codec: H264, maxPixels: 100 * 256 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 1600, height: 10 });
+            });
+
+            it("stops when no side has a block left to give up", () => {
+                const envelope = videoEnvelope({
+                    capabilities: { ...CAPABILITIES, minViewport: undefined, sensor: SENSOR_1080P.sensor },
+                    limits: { codec: H264, maxPixels: 100 },
+                    hints: undefined,
+                });
+                expect(envelope.maxResolution).to.deep.equal({ width: 12, height: 6 });
+            });
+
+            it("allocates the frame rate MaxMBPS allows for the coded frame", () => {
+                // 1920x1080 * 14 pixels a second: 14 plain frames, but 13 coded 1920x1088 frames.
+                const rate = 1920 * 1080 * 14;
+                const h264 = videoEnvelope({
+                    capabilities: SENSOR_1080P,
+                    limits: { codec: H264, maxPixelsPerSecond: rate },
+                    hints: undefined,
+                });
+                const h265 = videoEnvelope({
+                    capabilities: SENSOR_1080P,
+                    limits: { codec: H265, maxPixelsPerSecond: rate },
+                    hints: undefined,
+                });
+                expect(h264.maxFrameRate).to.equal(13);
+                expect(h265.maxFrameRate).to.equal(14);
+            });
+
+            it("gives a smaller frame size the frame rate MaxMBPS allows for its coded frame", () => {
+                // 1920x1080 * 14 pixels a second: 13 coded H.264 frames of 1920x1088.
+                const plan = videoPlan({
+                    capabilities: SENSOR_4_3,
+                    limits: { codec: H264, maxPixelsPerSecond: 1920 * 1080 * 14 },
+                    hints: undefined,
+                });
+                expect(planFrameRate(plan, { width: 1920, height: 1080 })).to.equal(13);
+            });
         });
 
         it("spends the peer's pixel-rate budget on frame size rather than allocating past it", () => {
@@ -465,7 +767,8 @@ describe("streamPolicy", () => {
                 limits: { codec: H265, maxPixels: 1000000 },
                 hints: undefined,
             });
-            expect(envelope.maxResolution).to.deep.equal({ width: 1332, height: 750 });
+            // Area scaling gives 1332x750, coded as 1336x752; lowering the width to 1328 keeps the larger frame.
+            expect(envelope.maxResolution).to.deep.equal({ width: 1328, height: 750 });
         });
 
         it("narrows the frame rate to the SDP's pixel-rate cap", () => {
@@ -483,8 +786,9 @@ describe("streamPolicy", () => {
                 limits: { codec: H265, maxPixels: 320 * 180 },
                 hints: undefined,
             });
-            expect(envelope.maxResolution).to.deep.equal({ width: 320, height: 180 });
-            expect(envelope.minResolution).to.deep.equal({ width: 320, height: 180 });
+            // H.265 codes 180 rows as 184, so the ceiling is 176 rows.
+            expect(envelope.maxResolution).to.deep.equal({ width: 320, height: 176 });
+            expect(envelope.minResolution).to.deep.equal({ width: 320, height: 176 });
         });
 
         it("narrows to explicit caller hints", () => {
@@ -636,7 +940,7 @@ describe("streamPolicy", () => {
                     limits: { codec: H265, maxPixels: 960 * 540 },
                     hints: undefined,
                 });
-                expect(small.envelope.maxResolution).to.deep.equal({ width: 960, height: 540 });
+                expect(small.envelope.maxResolution).to.deep.equal({ width: 960, height: 536 });
                 expect(small.envelope.minBitRate).to.equal(1000000);
             });
         });
@@ -706,6 +1010,76 @@ describe("streamPolicy", () => {
         });
     });
 
+    describe("encodersPinned", () => {
+        const video = (videoStreamId: number): AllocatedVideoStream => ({
+            videoStreamId,
+            overlays: NO_OVERLAYS,
+            streamUsage: 3,
+            videoCodec: H265,
+            minResolution: { width: 640, height: 360 },
+            maxResolution: { width: 640, height: 360 },
+            minFrameRate: 30,
+            maxFrameRate: 30,
+            minBitRate: 512000,
+            maxBitRate: 512000,
+            keyFrameInterval: 4000,
+            referenceCount: 1,
+        });
+        const snapshot = (encodedPixels: boolean, hardwareEncoder: boolean): AllocatedSnapshotStream => ({
+            overlays: NO_OVERLAYS,
+            snapshotStreamId: 1,
+            imageCodec: 0,
+            minResolution: { width: 640, height: 360 },
+            maxResolution: { width: 640, height: 360 },
+            quality: 90,
+            referenceCount: 0,
+            frameRate: 1,
+            encodedPixels,
+            hardwareEncoder,
+        });
+        const pinned = (
+            maxConcurrentEncoders: number | undefined,
+            videoStreams: AllocatedVideoStream[],
+            snapshotStreams = new Array<AllocatedSnapshotStream>(),
+            canFree = (): boolean => false,
+        ): boolean =>
+            encodersPinned({
+                maxConcurrentEncoders,
+                videoStreams,
+                snapshotStreams,
+                canFreeVideo: canFree,
+                canFreeSnapshot: canFree,
+            });
+
+        it("is true when streams that cannot be freed fill every encoder", () => {
+            expect(pinned(1, [video(1)])).to.equal(true);
+        });
+
+        it("is false while an encoder is left", () => {
+            expect(pinned(2, [video(1)])).to.equal(false);
+        });
+
+        it("does not count a stream the request can free", () => {
+            expect(pinned(1, [video(1)], [], () => true)).to.equal(false);
+        });
+
+        it("is false when the camera states no encoder count", () => {
+            expect(pinned(undefined, [video(1)])).to.equal(false);
+        });
+
+        it("counts a snapshot stream with encoded pixels and a hardware encoder", () => {
+            expect(pinned(2, [video(1)], [snapshot(true, true)])).to.equal(true);
+        });
+
+        it("does not count a snapshot stream without encoded pixels", () => {
+            expect(pinned(2, [video(1)], [snapshot(false, true)])).to.equal(false);
+        });
+
+        it("does not count a snapshot stream without a hardware encoder", () => {
+            expect(pinned(2, [video(1)], [snapshot(true, false)])).to.equal(false);
+        });
+    });
+
     describe("findReusableVideoStream", () => {
         const LIVE_VIEW_H265 = videoCallerBounds({ codec: H265 }, undefined);
 
@@ -717,6 +1091,7 @@ describe("streamPolicy", () => {
                 allowedFrameRate: envelope.maxFrameRate,
                 limits: {},
                 bitRatePoints: [],
+                frameSizes: [],
                 certificationWindow: undefined,
             };
         }
@@ -727,7 +1102,7 @@ describe("streamPolicy", () => {
             envelope: VideoEnvelope,
             bounds: ReturnType<typeof videoCallerBounds>,
         ): AllocatedVideoStream | undefined {
-            return findReusableVideoStream(streams, planOf(envelope), bounds, () => envelope.maxFrameRate);
+            return findReusableVideoStream(streams, planOf(envelope), bounds, () => envelope);
         }
 
         const REQUEST = {
@@ -741,6 +1116,9 @@ describe("streamPolicy", () => {
             keyFrameInterval: 2000,
             overlays: {},
         };
+
+        /** A first window at `maxFrameRate`, the size the request's own. */
+        const atRate = (maxFrameRate: number): VideoEnvelope => ({ ...REQUEST, maxFrameRate });
 
         function stream(
             overrides: Partial<{
@@ -798,7 +1176,7 @@ describe("streamPolicy", () => {
                     maxBitRate: 1000000,
                 });
             const reused = (candidate: AllocatedVideoStream) =>
-                findReusableVideoStream([candidate], plan, LIVE_VIEW_H265, () => 30)?.videoStreamId;
+                findReusableVideoStream([candidate], plan, LIVE_VIEW_H265, () => atRate(30))?.videoStreamId;
 
             it("reuses a smaller stream down to the floor of its own frame size", () => {
                 expect(reused(smaller(500000))).to.equal(1);
@@ -830,7 +1208,8 @@ describe("streamPolicy", () => {
                     hints: undefined,
                 });
                 const reusedBy = (minBitRate: number) =>
-                    findReusableVideoStream([smaller(minBitRate)], hdPlan, LIVE_VIEW_H265, () => 30)?.videoStreamId;
+                    findReusableVideoStream([smaller(minBitRate)], hdPlan, LIVE_VIEW_H265, () => atRate(30))
+                        ?.videoStreamId;
                 expect(reusedBy(1000000)).to.equal(1);
                 expect(reusedBy(900000)).to.equal(undefined);
             });
@@ -843,8 +1222,10 @@ describe("streamPolicy", () => {
         it("reuses a stream above the default frame rate cap, up to the rate the plan allows", () => {
             const fast = stream({ minFrameRate: 30, maxFrameRate: 120 });
             const plan = (allowedFrameRate: number) => ({ ...planOf(REQUEST, 1), allowedFrameRate });
-            expect(findReusableVideoStream([fast], plan(120), LIVE_VIEW_H265, () => 30)?.videoStreamId).to.equal(1);
-            expect(findReusableVideoStream([fast], plan(60), LIVE_VIEW_H265, () => 30)).to.equal(undefined);
+            expect(
+                findReusableVideoStream([fast], plan(120), LIVE_VIEW_H265, () => atRate(30))?.videoStreamId,
+            ).to.equal(1);
+            expect(findReusableVideoStream([fast], plan(60), LIVE_VIEW_H265, () => atRate(30))).to.equal(undefined);
         });
 
         it("refuses a stream whose floor is below the requested floor", () => {
@@ -872,6 +1253,33 @@ describe("streamPolicy", () => {
             expect(reusable([internal], REQUEST, LIVE_VIEW_H265)).to.equal(internal);
         });
 
+        describe("a stated max_resolution", () => {
+            const WIDE = { ...REQUEST, minResolution: { width: 640, height: 360 } };
+            const SMALL = stream({
+                minResolution: { width: 640, height: 360 },
+                maxResolution: { width: 640, height: 360 },
+            });
+            const STATED = videoCallerBounds({ codec: H265 }, { maxResolution: { width: 1920, height: 1080 } });
+
+            it("refuses a running stream smaller than the first window an allocate would ask", () => {
+                expect(findReusableVideoStream([SMALL], planOf(WIDE), STATED, () => WIDE)).to.equal(undefined);
+            });
+
+            it("reuses a stream that reaches the first window's size", () => {
+                expect(findReusableVideoStream([stream()], planOf(WIDE), STATED, () => WIDE)?.videoStreamId).to.equal(
+                    1,
+                );
+            });
+
+            it("reuses the smaller stream when the caller states no size", () => {
+                expect(findReusableVideoStream([SMALL], planOf(WIDE), LIVE_VIEW_H265, () => WIDE)).to.equal(SMALL);
+            });
+
+            it("reuses the smaller stream when no window fits the encoder budget", () => {
+                expect(findReusableVideoStream([SMALL], planOf(WIDE), STATED, () => undefined)).to.equal(SMALL);
+            });
+        });
+
         it("prefers a stream of the session's usage among equal candidates", () => {
             const recording = stream({ videoStreamId: 1, streamUsage: RECORDING_USAGE });
             const liveView = stream({ videoStreamId: 2 });
@@ -879,7 +1287,7 @@ describe("streamPolicy", () => {
                 [recording, liveView],
                 planOf(REQUEST),
                 LIVE_VIEW_H265,
-                () => REQUEST.maxFrameRate,
+                () => REQUEST,
                 LIVE_VIEW,
             );
             expect(found?.videoStreamId).to.equal(2);
@@ -892,7 +1300,7 @@ describe("streamPolicy", () => {
                 [runningRecording, idleLiveView],
                 planOf(REQUEST),
                 LIVE_VIEW_H265,
-                () => REQUEST.maxFrameRate,
+                () => REQUEST,
                 LIVE_VIEW,
             );
             expect(found?.videoStreamId).to.equal(2);
@@ -930,8 +1338,9 @@ describe("streamPolicy", () => {
         it("measures the frame rate range from the plan's floor, not from its target rate", () => {
             const target = { ...REQUEST, minFrameRate: 30 };
             expect(
-                findReusableVideoStream([stream({ minFrameRate: 15 })], planOf(target, 1), LIVE_VIEW_H265, () => 30)
-                    ?.videoStreamId,
+                findReusableVideoStream([stream({ minFrameRate: 15 })], planOf(target, 1), LIVE_VIEW_H265, () =>
+                    atRate(30),
+                )?.videoStreamId,
             ).to.equal(1);
         });
 
@@ -940,9 +1349,11 @@ describe("streamPolicy", () => {
             const target = { ...REQUEST, minFrameRate: 30 };
             const slower = stream({ minFrameRate: 15, maxFrameRate: 15 });
             expect(
-                findReusableVideoStream([slower], planOf(target, 1), LIVE_VIEW_H265, () => 15)?.videoStreamId,
+                findReusableVideoStream([slower], planOf(target, 1), LIVE_VIEW_H265, () => atRate(15))?.videoStreamId,
             ).to.equal(1);
-            expect(findReusableVideoStream([slower], planOf(target, 1), LIVE_VIEW_H265, () => 30)).to.equal(undefined);
+            expect(findReusableVideoStream([slower], planOf(target, 1), LIVE_VIEW_H265, () => atRate(30))).to.equal(
+                undefined,
+            );
         });
 
         it("reuses a slower stream when no window fits the encoder budget", () => {
@@ -1002,6 +1413,52 @@ describe("streamPolicy", () => {
         it("refuses a stream past the pixel budget the offer stated for the selected codec", () => {
             const bounds = videoCallerBounds({ codec: H265, maxPixels: 1280 * 720 }, undefined);
             expect(satisfiesVideoCallerBounds(STREAM, bounds)).to.equal(false);
+        });
+
+        describe("the coded frame of a running stream", () => {
+            const sized = (width: number, height: number, videoCodec: number) => ({
+                ...STREAM,
+                videoCodec,
+                maxResolution: { width, height },
+            });
+
+            it("refuses 1108x830 under H.264 MaxFS 3600, as it is coded as 70 x 52 = 3640 macroblocks", () => {
+                const bounds = videoCallerBounds({ codec: H264, maxPixels: 3600 * 256 }, undefined);
+                expect(satisfiesVideoCallerBounds(sized(1108, 830, H264), bounds)).to.equal(false);
+                expect(satisfiesVideoCallerBounds(sized(1104, 830, H264), bounds)).to.equal(true);
+            });
+
+            it("accepts 1112x824 under the same limit for H.265, which rounds to 8 samples a side", () => {
+                expect(
+                    satisfiesVideoCallerBounds(
+                        sized(1112, 824, H265),
+                        videoCallerBounds({ codec: H265, maxPixels: 3600 * 256 }, undefined),
+                    ),
+                ).to.equal(true);
+                expect(
+                    satisfiesVideoCallerBounds(
+                        sized(1112, 824, H264),
+                        videoCallerBounds({ codec: H264, maxPixels: 3600 * 256 }, undefined),
+                    ),
+                ).to.equal(false);
+            });
+
+            it("refuses 1920x1080 at 14 fps under H.264 MaxMBPS that decodes 13 coded 1920x1088 frames", () => {
+                const rate = 1920 * 1080 * 14;
+                const at14 = (videoCodec: number) => ({ ...sized(1920, 1080, videoCodec), maxFrameRate: 14 });
+                expect(
+                    satisfiesVideoCallerBounds(
+                        at14(H264),
+                        videoCallerBounds({ codec: H264, maxPixelsPerSecond: rate }, undefined),
+                    ),
+                ).to.equal(false);
+                expect(
+                    satisfiesVideoCallerBounds(
+                        at14(H265),
+                        videoCallerBounds({ codec: H265, maxPixelsPerSecond: rate }, undefined),
+                    ),
+                ).to.equal(true);
+            });
         });
 
         it("refuses a stream past the frame rate the offer stated", () => {

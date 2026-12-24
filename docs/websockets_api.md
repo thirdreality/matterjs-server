@@ -10,7 +10,7 @@ On connection, the server immediately sends a `server_info` message with fabric 
 {
   "fabric_id": 1234567890,
   "compressed_fabric_id": 9876543210,
-  "schema_version": 14,
+  "schema_version": 15,
   "min_supported_schema_version": 11,
   "sdk_version": "matter-server/1.1.7 (matter.js/0.17.5-alpha)",
   "wifi_credentials_set": true,
@@ -273,6 +273,8 @@ Removes a named entry, or clears the reserved `default` (zeroing its SSID + secr
 ```
 
 **set_default_fabric_label** - Set the default fabric label
+
+The server trims the label, uses `HomeAssistant` for an empty label or `null`, and cuts it to 32 UTF-8 bytes without splitting a code point.
 
 The answer comes once the server holds the new label. The server then tells the connected nodes in the background, a few at a time. A node that is not reached keeps its old label until the server starts again and connects to it.
 
@@ -603,6 +605,20 @@ wildcard endpoint, a value matter.js cannot encode fails with `InvalidArguments`
 Write is an error reply. A write to an imported test node reports `0` without a device having answered; a test node
 takes no wildcard endpoint.
 
+A fabric-scoped list, such as the ACL (`0/31/0`) or Binding (`*/30/0`), is written only for the controller's fabric:
+the list replaces the controller's entries, and the entries of other fabrics stay on the node. An entry may leave out
+the FabricIndex (tag `254`), give `0` or `null` (the default of the CHIP Python cluster classes), or give the
+controller's fabric index. An entry with any other FabricIndex fails the write with `Status` `135`
+(CONSTRAINT_ERROR), or with `InvalidArguments` for a wildcard endpoint, before anything is sent. So does a
+FabricIndex the server cannot check yet, because it does not know the controller's fabric index on the node. A group
+write takes no FabricIndex other than `0` or `null`, because its members may know the controller by different
+indexes; any other fails with `InvalidArguments`. In
+that state, a write to a specific endpoint without `timed_request_timeout_ms` fails with `Status` `135` even without
+a FabricIndex.
+
+While a `write_atomic_attribute` is open on the cluster (schema 15), a write to an attribute that requires atomic writes
+is not sent and answers `156` (BUSY), see below.
+
 A write to a specific endpoint without `timed_request_timeout_ms` also updates the node data at once. A wildcard or
 timed write changes the node data only with the device's next report, so without a subscription it stays unchanged
 until the next read.
@@ -618,6 +634,81 @@ sent with the response suppressed, so no node answers and there is no status to 
 back, so a groupcast write that every node rejects — a read-only attribute, an attribute none of them
 has — is answered exactly like one they all applied. A wildcard cluster or attribute is refused for a
 group as it is for a node, and so is `timed_request_timeout_ms`.
+
+**write_atomic_attribute** *(schema 15+)* - Write an attribute that requires atomic writes
+
+Some attributes have the Atomic quality (Matter spec §7.7.11): a device accepts a write to them only inside an atomic
+write (§7.15). Today these are the Thermostat `Presets` (`1/513/80`) and `Schedules` (`1/513/81`) attributes. This
+command runs the whole atomic write for one such attribute: the server sends an `AtomicRequest` BeginWrite, the write,
+and then an `AtomicRequest` CommitWrite. When the device refuses a part of the write, the server sends a RollbackWrite
+instead of the commit. The device applies the value only when the commit succeeds.
+
+```json
+{
+  "message_id": "1",
+  "command": "write_atomic_attribute",
+  "args": {
+    "node_id": 1,
+    "attribute_path": "1/513/80",
+    "value": [{ "0": null, "1": 1, "3": 2600, "4": 2000, "5": false }],
+    "data_version": 1234567
+  }
+}
+```
+
+- `value` replaces the whole attribute value. For `Presets` it is the complete list: an existing preset left out of
+  it is removed, which the device refuses for a built-in or active preset or one a schedule uses (spec §4.3.11.50).
+  Read the current list first and send it with the changes.
+- `data_version` (required unless `skip_data_version_check` is set): the data version of the attribute's cluster, as
+  `read` returns it in `data_versions` under `endpoint/cluster` (`"1/513"`). The write carries it, so the device
+  refuses the write with `146` (DATA_VERSION_MISMATCH) when anything in the cluster changed since that read (spec
+  §8.7.3.2), and the server rolls back. This keeps a client from overwriting a change made elsewhere with a list it
+  read before. The data version covers the whole cluster, so a change of another attribute, such as the measured
+  temperature, also counts; read again and retry.
+- `skip_data_version_check`: when `true`, the server sends the write without a data version, so the value replaces
+  whatever the cluster holds. Use it only when the value does not come from an earlier read. `data_version` must then
+  be left out or `null`; giving both is refused with `InvalidArguments`.
+- `ignore_data_version_mismatch`: when `true` and the device refuses the write with `146`, the server sends the same
+  write again without the data version, in the same atomic write. The value then replaces whatever changed since the
+  read. A device may also check the data version again at the commit (spec §7.15.6.4.2); the flag does not cover that,
+  and the commit then fails with `146`. It has no effect with `skip_data_version_check`.
+- `attribute_path` names one attribute on one endpoint; a wildcard, a group node id, or an attribute without the Atomic
+  quality is refused with `InvalidArguments`. Write any other attribute with `write_attribute`.
+- `timed_request_timeout_ms`: sends the write as a timed write, as for `write_attribute`. A timed write, by a value
+  above 0 or because the attribute requires timed writes, is refused with `InvalidArguments` when it has a
+  `data_version`; it needs `skip_data_version_check`.
+- `atomic_timeout_ms`: how long the device keeps the pending write, an integer from 1 to 65535; 30000 when not given. The
+  device may answer with a shorter time.
+
+Response: one entry, in the format of `write_attribute`. `Status` is `0` when the device committed the value.
+Otherwise it is the first status that was not a success. It comes from the BeginWrite (for example `156` BUSY or `203`
+INVALID_IN_STATE), from the write, or from the commit. When the device names a failing attribute in its answer,
+`Status` is that attribute's status; otherwise it is the status of the whole answer. A write to an imported test node
+reports `0` without a device having answered.
+
+The device knows every client of this server as the same writer, because the controller's node id identifies the
+writer (spec §7.15.2). While a client holds an atomic write of its own on the same cluster and endpoint, opened with
+`device_command`, this command fails with `203` (INVALID_IN_STATE) and leaves that atomic write open. A client that
+manages atomic writes itself keeps using `device_command` and `write_attribute`. Such a client must check the status
+of its `write_attribute` and roll back when it is not `0`: while the server holds the lock described below, that write
+answers `156` (BUSY) inside the client's own atomic write, and a CommitWrite after it succeeds with nothing written.
+
+For the same reason, the server keeps its own atomic writes apart from other writes. While a `write_atomic_attribute`
+is open on a cluster of an endpoint, another `write_atomic_attribute` and every `write_attribute` to an attribute of that
+cluster that requires atomic writes answer `156` (BUSY) at once, without anything being sent. A `write_attribute` with a
+wildcard endpoint answers BUSY for every endpoint that has the cluster. Without this, the device would take such a write
+into the open atomic write. Writes to the cluster's other attributes, such as a setpoint, are sent as usual. A groupcast
+write is not checked. When the server cannot roll back a failed atomic write, for example because the device does not
+answer, or the answer to its BeginWrite is lost, the device may keep the atomic write open until its timeout; the
+server then keeps answering BUSY until that timeout has passed. After a lost BeginWrite answer the server sends no
+rollback, because it could discard an atomic write that another client opened with `device_command`.
+
+The node data changes only with the device's next report, as for a timed `write_attribute`, so a value the device does
+not commit never shows up in it.
+
+```json
+[{ "Path": { "EndpointId": 1, "ClusterId": 513, "AttributeId": 80 }, "Status": 0 }]
+```
 
 ### Subscriptions and generic read
 
@@ -1037,7 +1128,9 @@ timeout failure, or a response payload matter.js cannot decode, fails the whole 
 
 **set_acl_entry** - Set ACL entries on a node
 
-Replaces the ACL entries for the controller's fabric on the target node. The server automatically determines the fabric index.
+Replaces the ACL entries for the controller's fabric on the target node. The entries carry no fabric index: the node
+assigns the controller's fabric, and the entries of other fabrics stay on the node. While the controller's fabric
+index on the node is not known yet, the call answers `Status` `135` (CONSTRAINT_ERROR).
 
 ```json
 {
@@ -1087,6 +1180,9 @@ subject that names the node itself is left out, because a node always has access
 }
 ```
 
+Replaces the bindings for the controller's fabric on `endpoint`, like `set_acl_entry` does for the ACL, and answers
+`Status` `135` the same way while the controller's fabric index on the node is not known yet.
+
 Response: one entry for the Binding attribute of `endpoint`, with the status the node answered. Every call sends the
 write to the node, also when the bindings equal the current ones.
 
@@ -1106,6 +1202,9 @@ write to the node, also when the bindings equal the current ones.
 
 **update_node** - Apply a firmware update
 
+Fails with `UpdateError` (11) when the device cannot take the update: it already runs this or a newer version, it
+transfers another update right now, or it does not support OTA updates.
+
 ```json
 {
   "message_id": "1",
@@ -1122,7 +1221,8 @@ write to the node, also when the bindings equal the current ones.
 Returns an `upload_id` that must be POSTed to `/ota-upload/<upload_id>` (see HTTP Endpoints
 below) within `expires_in` seconds, from the same client that reserved it. Reserving an id also
 claims one of the server's limited in-flight upload slots, so a client must follow through or let
-the reservation expire before retrying. Requires OTA support to be enabled (no `--disable-ota`).
+the reservation expire before retrying. Requires OTA support to be enabled (no `--disable-ota`) and
+`--enable-test-net-dcl`, because the OTA provider only serves local images while test images are allowed.
 
 ```json
 {
@@ -1392,9 +1492,9 @@ Required: `node_id`, `endpoint_id` and `stream_usage` — the same data the Matt
 
 What the client gets: the best video stream the camera can serve, within what the offer can decode and within the camera's free encoder capacity, and an audio stream if one can be served.
 
-- **Video.** The codec is the first one the camera states that the offer can decode. The resolution goes up to the sensor size, cut to the decode ceiling in the offer's `a=fmtp` lines. A browser's offer (H.264 level 3.1) therefore gets at most 1280x720. The frame rate is one value, not a range: 30 fps, or lower when the offer cannot decode 30 at that size or `max_fps` is lower. A caller-stated `max_frame_rate` replaces the 30 and allows up to `max_fps`; a `min_frame_rate` above 30 raises it. Cameras accept frame rates they cannot deliver: a tested camera accepted 640x480 at 90 fps and sent black video. The bit rate starts at 8000000 bit/s, or lower when the offer's bit-rate ceiling (`max-br`, or the level's) or the camera's `max_network_bandwidth` is lower. `max_network_bandwidth` is the network link's capacity, not what the encoder serves, so it never raises the start. A caller-stated `max_bit_rate` or `min_bit_rate` can. The key frame interval is 4000 ms. No overlay is asked for.
+- **Video.** The codec is the first one the camera states that the offer can decode. The resolution goes up to the sensor size, cut to the decode ceiling in the offer's `a=fmtp` lines. A browser's offer (H.264 level 3.1) therefore gets at most 1280x720, unless the caller states `max_resolution`. The frame rate is one value, not a range: 30 fps, or lower when the offer cannot decode 30 at that size or `max_fps` is lower. A caller-stated `max_frame_rate` replaces the 30 and allows up to `max_fps`; a `min_frame_rate` above 30 raises it. Cameras accept frame rates they cannot deliver: a tested camera accepted 640x480 at 90 fps and sent black video. The bit rate starts at 8000000 bit/s, or lower when the offer's bit-rate ceiling (`max-br`, or the level's) or the camera's `max_network_bandwidth` is lower. `max_network_bandwidth` is the network link's capacity, not what the encoder serves, so it never raises the start. A caller-stated `max_bit_rate` or `min_bit_rate` can. The key frame interval is 4000 ms. No overlay is asked for.
 - **Retries.** A camera can refuse a request that is inside every limit it publishes. The server then retries with smaller requests (see **Retries** below).
-- **Capacity.** A stream already on the camera that fits is reused. A new stream is sized to the camera's free encoder capacity, giving up frame size before frame rate. When the camera reports it is full, the server may deallocate a stream nothing references, possibly another controller's (`allow_eviction`, below).
+- **Capacity.** A stream already on the camera that fits is reused. A new stream is sized to the camera's free encoder capacity, giving up frame size before frame rate. When the camera reports it is full, the server may deallocate a stream nothing references, possibly another controller's (`allow_eviction`, below). When streams the server cannot free already hold every encoder the camera states (`MaxConcurrentEncoders`), the server asks once, for its best request only, since only a stream the camera already has can match it. If the camera refuses, the server hands out the best existing stream within the caller's bounds as `degraded`, or fails with error 103 (no capacity), also when the camera refused that request as unservable.
 - **Audio.** The first microphone codec the offer can receive, with the camera's largest channel count, its highest sample rate and bit depth, and 64000 bit/s. If no audio stream can be served, `audio` is `null` and the session still opens.
 - **Without `sdp`.** The server sends `SolicitOffer`. No offer bounds the stream, so only the camera and its encoder capacity do. The camera's offer arrives as a `webrtc_callback` `offer` event; answer it with `camera_provide_answer`.
 
@@ -1405,7 +1505,7 @@ What the client gets: the best video stream the camera can serve, within what th
 - After `"provide_offer"` the camera answers with an `answer` event, and the client only trickles candidates with `camera_provide_ice_candidates`.
 - After `"solicit_offer"` the camera sends an `offer` event, and the client owes the SDP answer through `camera_provide_answer`.
 
-**Signalling arrives after this response.** The camera can send its `answer`, `offer`, ICE candidates or `end` while `camera_start_stream` is still in flight. The server holds these `webrtc_callback` events of the new session, and a `camera_session_ended` for it, and sends them right after the response, in the order they arrived. So the response carrying `webrtc_session_id` reaches the connection before the first event of its session. A client library that handles several frames of one socket read without yielding (Node's `ws`, possibly others) must record the id while it handles the response, not after the caller's `await` resumes. On an error response the held events are discarded: the server sends `EndSession` for the session before it answers with the error, and the client never learned its id. Events of every other session, and events on other connections, are not held. A re-offer through `send_webrtc_provider_command` is not covered: its answer can arrive before or after that command's response.
+**Signalling arrives after this response.** The camera can send its `answer`, `offer`, ICE candidates or `end` while `camera_start_stream` is still in flight. The server holds these `webrtc_callback` events of the new session, and a `camera_session_ended` for it, and sends them right after the response, in the order they arrived. So the response carrying `webrtc_session_id` reaches the connection before the first event of its session. A client library that handles several frames of one socket read without yielding (Node's `ws`, possibly others) must record the id while it handles the response, not after the caller's `await` resumes. On an error response the held events are discarded: the server sends `EndSession` for the session before it answers with the error, and the client never learned its id. Events of every other session, and events on other connections, are not held. `send_webrtc_provider_command` holds the `webrtc_callback` events of a session its `ProvideOffer` or `SolicitOffer` opens the same way, on the connection that sent it. The answer to a re-offer is not held: it can arrive before or after that command's response.
 
 **A key of your own.** `client_session_key` is a string of 1 to 128 characters the client chooses. With it, the client never has to learn the id before it can act on the session:
 
@@ -1437,7 +1537,7 @@ Every optional argument, stated or not:
 | Key | What it controls |
 |---|---|
 | `codecs` | Acceptable codecs, in order of preference. The caller's order wins over the camera's |
-| `min_resolution`, `max_resolution` | Frame-size floor and ceiling |
+| `min_resolution`, `max_resolution` | Frame-size floor and ceiling. A `max_resolution` above the offer's frame size raises that limit, see **The offer's decode ceiling** below. A stated `max_resolution` is also the size reuse aims for: a smaller existing stream is not reused (see **The encoder budget**) |
 | `min_frame_rate`, `max_frame_rate` | Frame-rate floor and ceiling. The server still asks for one frame rate, the highest these allow; the floor is how low a retry or the encoder budget may go. Without `max_frame_rate` the ceiling is 30, or `min_frame_rate` if higher |
 | `min_bit_rate`, `max_bit_rate` | Bit-rate floor and ceiling |
 | `watermark_enabled`, `osd_enabled` | Whether the camera burns in its watermark or a date/time/name banner. See **The overlays** below |
@@ -1485,7 +1585,7 @@ The server never goes outside a limit the caller sets, and never swaps a codec. 
 A track that was asked for and could not be resolved fails with:
 
 - error 102 when the camera, the offer or the request rules the track out; `reason` says which;
-- error 103 when the camera refused the allocation for lack of capacity;
+- error 103 when the camera refused the allocation for lack of capacity, or when every encoder is held by streams the server cannot free (see **Capacity**);
 - error 7 (`SDKStackError`) when the device accepts the allocation but never returns a stream id;
 - error 0 (`UnknownError`) for a device status the allocation ladder does not recognize — anything other than `DynamicConstraintError`, `ResourceExhausted` or `ConstraintError`.
 
@@ -1533,13 +1633,15 @@ A track the caller *asked for* that the offer refuses is `reason: "offer"` inste
 - An `sdp` with no section of a kind refuses that kind as well. The answer carries exactly the m-lines of the offer it answers (RFC 3264 §6), so there is nothing to send such a track in.
 - Without `sdp` the camera writes the offer itself, and no kind is refused. The camera's offer and the client's answer through `camera_provide_answer` then decide talkback, and the server changes neither. `talkback: true` is refused with error 8 there, because the server cannot act on it; `talkback: false` is accepted. The response's `talkback` is always `false` for `mode: "solicit_offer"`.
 
-**The offer's decode ceiling.** The offer's `a=fmtp` lines are read as the peer's decode ceiling, per codec, and every rung of the allocation is bound by them. Both the explicit parameters and the codec's own level are read, each under that codec's own payload format:
+**The offer's decode ceiling.** The offer's `a=fmtp` lines are read as the peer's decode ceiling, per codec, and every rung of the allocation is bound by them, raised by a larger `max_resolution` as described below. Both the explicit parameters and the codec's own level are read, each under that codec's own payload format:
 
 - H.264: `profile-level-id` (mapped through ITU-T H.264 Table A-1 MaxFS / MaxMBPS / MaxBR), plus `max-fs` and `max-mbps` in macroblocks and `max-br` in units of 1000 bits per second (RFC 6184 §8.1). `max-fr` in frames per second is read on an H.264 record as well; RFC 6184 does not define it, it is the VP8 parameter of RFC 7741 §6.1.
 - H.265: `level-id` (mapped through ITU-T H.265 Table A.8 MaxLumaPs and Table A.9 MaxLumaSr), plus `max-lps` and `max-lsr` in luma samples, `max-fps` in frames per 100 seconds and `max-br` in the same units (RFC 7798 §7.1).
 - Where a record states both a level and an explicit parameter, the explicit one wins: both RFCs define it as signalling a capability at or above the level's.
 - A name one codec defines is never read on another codec's record.
-- Every browser offers H.264 at level 3.1 with no `max-fs`, so an offer from a browser bounds the stream at 1280x720. A client that wants more offers a higher level.
+- The frame is counted in whole coding blocks, as the decoder counts it: 16x16 macroblocks for H.264, blocks of at least 8x8 samples for H.265.
+- Every browser offers H.264 at level 3.1 with no `max-fs`, so an offer from a browser bounds the stream at 1280x720 for a 16:9 camera and at 1104x830 for a 4:3 camera.
+- A `max_resolution` whose coded frame is larger than the offer's frame size limit (the level's, `max-fs` or `max-lps`) raises that limit to it, for every rung including reuse. The pixel rate limit rises in the same proportion, so the stated size keeps the frame rate the offer allows at its own frame size: 30 fps for H.264 level 3.1. Browsers usually decode larger frames than the level they offer, so a client that wants more than 1280x720 states the size it shows. A client that cannot decode the stated size gets no picture. The offer's frame rate (`max-fr`, `max-fps`) and bit rate limits are unchanged. A `max_resolution` within the offer's frame size changes nothing. The server logs at info level when it raises the limits. A codec whose level the server cannot read stays unselectable.
 - A codec whose stated decode ceiling the server cannot read is not selectable for that session. That covers a level the tables do not map — a `profile-level-id` that is not three bytes of base16, or a level value the tables do not list — and a capability parameter whose value is not a whole number, such as `max-fs=8160px`. The parameter overrides the level, so the level does not bound the codec either, and treating the parameter as absent would leave the codec unbounded.
 - If that leaves no codec the camera and the peer share, the call fails with error 102 and `reason: "level"`, instead of serving a stream with no bound held against it.
 - A codec that states no level and no explicit parameter is unbounded by the offer. The RFC defaults for an absent level are not applied: H.264's is Baseline level 1, and inferring it would refuse offers no peer meant to restrict.
@@ -1549,7 +1651,7 @@ A track the caller *asked for* that the offer refuses is `reason: "offer"` inste
 - No request goes below a floor the caller stated.
 - The server takes a stream only after the camera itself answered `ResourceExhausted`, never on the budget alone.
 - If the camera refuses a frame rate the budget chose, the server goes back to the higher rate and asks the camera.
-- A stream already on the camera is never measured against the budget, because it already draws on it. It is reused when it is at least as fast as what a new stream could get within the budget, or whenever no new stream fits the budget.
+- A stream already on the camera is never measured against the budget, because it already draws on it. It is reused when it is at least as fast as what a new stream could get within the budget. When the caller states `max_resolution`, it must also be at least as large. When no new stream fits the budget, any stream within the bounds is reused. Without `max_resolution` a smaller stream is reused.
 
 **The rung order.** The server tries, in this order:
 
@@ -1567,7 +1669,7 @@ A track the caller *asked for* that the offer refuses is `reason: "offer"` inste
 
 **Retries.** Cameras accept a `VideoStreamAllocate` only when the whole requested range fits one of their internal stream profiles, and they do not publish all of a profile's limits. A tested camera, for example, refuses any frame rate range reaching below 30, any bit rate over 2 Mbit/s and any key frame interval other than 4000 ms, and its attributes state none of these. This is why the server always asks for one frame rate, never a range, and uses a key frame interval of 4000 ms. The spec recommends 4000 ms only for push transports; the value is used here because it is the only one this camera accepted.
 
-- When the camera answers `DynamicConstraintError` (it cannot serve that range), the server gives up quality in this order: bit rate first (halved until it reaches the camera's minimum bit rate for that frame size, from the `rate_distortion_points` entry at or just below that size, or the lowest bit rate any entry states when the size is below every entry), then frame rate (halved up to two times), and frame size last (each side halved up to two times). A stream keeps its frame size longest, so a camera that serves its full size only at a lower frame rate gets the full size. After a smaller size, the frame rate starts again at the highest the frame rate ceiling and the offer allow at that size, and the bit rate goes on halving from where it was, down to the smaller size's minimum.
+- When the camera answers `DynamicConstraintError` (it cannot serve that range), the server gives up quality in this order: bit rate first (halved until it reaches the camera's minimum bit rate for that frame size, from the `rate_distortion_points` entry at or just below that size, or the lowest bit rate any entry states when the size is below every entry), then frame rate (halved up to two times), and frame size last (each side halved up to two times, with a stop at each `rate_distortion_points` size of the stream's codec that lies between the start and the second halving, is not larger than the start and not smaller than the request's minimum size on either side, since a camera may refuse every range whose maximum is not one of its sizes). A stream keeps its frame size longest, so a camera that serves its full size only at a lower frame rate gets the full size. After a smaller size, the frame rate starts again at the highest the frame rate ceiling and the offer allow at that size, and the bit rate goes on halving from where it was, down to the smaller size's minimum.
 - When the camera answers `ResourceExhausted` (it has no capacity), the server first tries a smaller size at the same frame rate, then takes a stream (see **Making room** below), and lowers the frame rate only when nothing can be taken. A lower bit rate does not free encoder capacity, so it is not tried for this. If the camera answers `DynamicConstraintError` to that lower frame rate, the server has found the camera's lowest frame rate and does not go lower. After a stream was taken, sizes the camera refused for lack of capacity are tried again, since the freed capacity may carry them, and at least one more allocate is always tried: if no smaller range is left, the range the camera refused for lack of capacity is asked again as it was.
 - No step goes below a floor or above a ceiling the caller stated, or past the offer's decode ceiling.
 - The camera may answer an allocate with the id of a stream it already has (§11.2.8.4). The server reads that stream back from the camera's list after the allocate. It hands it out only if it meets every bound the caller stated. The response describes the stream as the camera lists it then; a camera may narrow the stream's range to the request. A stream within those bounds but outside the range the server computed comes back with `degraded: true`. A stream outside the bounds stays on the camera; no smaller range is tried, because the camera would answer with the same stream, and the server goes on to rung 5 without that stream. The call fails with error 102 `reason: "bounds"` (without `bound`) only when rung 5 finds nothing either. The audio track follows the same rule (codec, `bit_rate`, `sample_rate`, `channel_count`); when the caller did not demand audio, the session continues without it.
@@ -1680,6 +1782,7 @@ Trickle ICE candidates into a session. `node_id`, `endpoint_id` and `ice_candida
 - `webrtc_session_id` and the sending connection follow the same rules as for `camera_provide_answer`.
 - Both or neither of `webrtc_session_id` and `client_session_key` is error 8.
 - `client_session_key` names a session this connection started with that key on this node and endpoint. While its `camera_start_stream` is still running, the candidates are queued, and sent with `ProvideIceCandidates` in the order they came, right after that command's response. The candidates of all commands queued by then go out together, in as few invokes as fit one Matter message. This command then answers once its own candidates were sent, with the camera's error if the camera refused an invoke that carried them (the first one, when they were split across invokes). At most 64 candidates wait per start; one more is error 8.
+- For a session that is already open, the candidates of one command also go out in as few invokes as fit one Matter message, in order. Every invoke is tried, and the command answers the first error. With `client_session_key`, an invoke whose key no longer names the session is not sent and counts as error 8. The invokes of one command all go out before those of a later command for the same session, so candidates reach the camera in the order the commands came.
 - Once a session is named by its key, keep naming it so. Only candidates sent with the key are kept in order behind the queued ones; a command naming the id goes out at once.
 - A key that names no starting or open session of this connection is error 8, and so are candidates queued for a start that failed or was cancelled, or whose session ended while the queue was being sent. The camera is not asked, so no `NOT_FOUND` status comes back as it does for an unknown id.
 
@@ -1892,7 +1995,7 @@ The official WebRTC Provider commands, for a client that allocates its own strea
 
 `command_name` is one of:
 
-- `ProvideOffer`, `SolicitOffer` (schema 12+): establish a session. The server fills in the originating endpoint, reconciles the stream fields against the camera's cluster revision and registers the session with its local WebRTC requestor. The response carries the camera's answer.
+- `ProvideOffer`, `SolicitOffer` (schema 12+): establish a session. The server fills in the originating endpoint, reconciles the stream fields against the camera's cluster revision and registers the session with its local WebRTC requestor. The response carries the camera's answer. On the sending connection, the new session's `webrtc_callback` events come after this response, as for `camera_start_stream`; other connections receive them as they arrive.
 - `ProvideAnswer`, `ProvideIceCandidates` (schema 14+): signal for a session the camera already holds. They establish nothing. The response is `null`, because the cluster defines no response payload for either. An id the camera cannot resolve to one of its own sessions comes back as the camera's own error. A server below schema 14 refuses them as an unsupported `command_name`.
 
 No other provider command is reachable this way. `EndSession` is not: `camera_stop_stream` owns it, because one session gets one `EndSession` and this server's local records for the session go with that invoke. A client that opened its session with `camera_start_stream` does not need this command for signalling: `camera_provide_answer` and `camera_provide_ice_candidates` send the same two commands with the same checks.
@@ -1947,6 +2050,8 @@ A value that fails is refused with error 8 naming the key as sent, instead of fa
 
 Import nodes from Home Assistant diagnostic dumps for testing purposes. Test nodes have node IDs >= 0xFFFFFFFE00000000.
 
+The dashboard's "Export node" button on a node page writes a dump in this format (`matter_<node id in hex>.json`); `@matter-server/ws-client` exports `createNodeDump(node)` for it. The dump writes `**REDACTED**`, the value a Home Assistant diagnostics download uses, for the attributes that identify a location, device or network, on every endpoint: NodeLabel, Location, SerialNumber and UniqueID (Basic Information), NodeLabel, SerialNumber and UniqueID (Bridged Device Basic Information), Networks and LastNetworkID (Network Commissioning), NetworkInterfaces (General Diagnostics), NetworkName, PanId, ExtendedPanId and MeshLocalPrefix (Thread Network Diagnostics), BSSID (Wi-Fi Network Diagnostics), PointOfDelivery and MeterSerialNumber (Meter Identification). This covers all attributes the Home Assistant download redacts, and more. The import gives the node a new test node ID and does not keep `matter_version`.
+
 ```json
 {
   "message_id": "1",
@@ -1974,9 +2079,9 @@ its header, not tied to any particular node — `check_node_update` will surface
 whose vendor/product matches. The endpoint exists only while OTA support is enabled; with
 `--disable-ota` it is not registered at all.
 
-A *test* image (typically vendor ID `0xfff1`) is stored like any other, but the OTA provider only
-serves test images when the server also runs with `--enable-test-net-dcl` — the same restriction
-that applies to `--ota-provider-dir`.
+The OTA provider only serves local images to a node when the server runs with
+`--enable-test-net-dcl`, the same restriction as for test images and for `--ota-provider-dir`.
+Without that option, `initiate_ota_upload` fails.
 
 ```
 POST /ota-upload/3f9a1c2e8b7d4a10f6c9e0b2d4a17853
@@ -2167,7 +2272,7 @@ Sent only to the owning connection, for example when the node was removed or the
   "data": {
     "fabric_id": 1234567890,
     "compressed_fabric_id": 9876543210,
-    "schema_version": 14,
+    "schema_version": 15,
     "min_supported_schema_version": 11,
     "sdk_version": "matter-server/1.1.7 (matter.js/0.17.5-alpha)",
     "wifi_credentials_set": true,
@@ -2264,9 +2369,9 @@ cases reach that. A session opened on the raw `send_webrtc_provider_command` rou
 with the camera subsystem, so its signalling is broadcast — including to a client driving a managed
 session on the same camera. An event for a session whose record has already been dropped is broadcast
 too. So is an event that arrives in the window between the server registering a session with its local
-WebRTC requestor and recording it — the requestor answers `NOT_FOUND` for every signalling command
-naming a session it has not registered, the camera's offer included, so nothing arrives before that
-registration.
+WebRTC requestor and recording it — the requestor delivers no signalling command naming a session it has
+not registered, the camera's offer included (it holds such a command while the server asks for a new
+session, else refuses it with `NOT_FOUND`), so nothing arrives before that registration.
 
 **camera_session_ended** *(schema 14+)* - A session this connection opened ended without its own command
 
@@ -2364,7 +2469,7 @@ cluster definition.
 
 ## Schema Version
 
-The current schema version is **14** (minimum supported **11**). Commands and events are marked with the schema that added them, for example **(schema 14+)**; see [the schema changelog](websocket-api-schema-changelog.md) for what each version added. The server reports `schema_version` and `min_supported_schema_version` in the initial connection message and via `server_info`. Clients should verify that the server's `schema_version` is within their supported range.
+The current schema version is **15** (minimum supported **11**). Commands and events are marked with the schema that added them, for example **(schema 14+)**; see [the schema changelog](websocket-api-schema-changelog.md) for what each version added. The server reports `schema_version` and `min_supported_schema_version` in the initial connection message and via `server_info`. Clients should verify that the server's `schema_version` is within their supported range.
 
 ## BigInt Handling
 
@@ -2503,6 +2608,7 @@ These commands are available only in the Matter.js server and not in the Python 
 | `disable_auto_subscription` | Switch the server's own subscription to one node off again (schema 14+) |
 | `parse_onboarding_payload` | Decode a QR code or manual pairing code without contacting a device (schema 14+) |
 | `batched_device_commands` | Send several commands to one node in a single InvokeRequest (schema 14+) |
+| `write_atomic_attribute` | Write an attribute with the Atomic quality inside one atomic write (schema 15+) |
 
 ### Data Differences
 

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { redactSensitiveCommandFields, type WebRtcCallbackData } from "@matter-server/ws-client";
+import { redactCommandResult, redactSensitiveCommandFields, type WebRtcCallbackData } from "@matter-server/ws-client";
 import {
     MatterError,
     Diagnostic,
@@ -12,6 +12,7 @@ import {
     camelize,
     ClusterId,
     Duration,
+    errorOf,
     FabricIndex,
     InternalError,
     isObject,
@@ -24,6 +25,7 @@ import {
     Seconds,
 } from "@matter/main";
 import { WebRtcTransportProvider } from "@matter/main/clusters";
+import { WebRtcTransportDefinitions } from "@matter/main/clusters/web-rtc-transport-definitions";
 import { ControllerCommissioningFlowOptions, OperationalDataset } from "@matter/main/protocol";
 import { EndpointNumber, ReceivedStatusResponseError } from "@matter/main/types";
 import { WebSocketServer } from "ws";
@@ -54,7 +56,7 @@ import { MatterController, registerThreadCredentialsFromHex } from "../controlle
 import type { TopologyNodeSource } from "../controller/NetworkTopologyService.js";
 import { decodeOnboardingPayload, isQrCode } from "../controller/onboardingPayload.js";
 import { TestNodeCommandHandler } from "../controller/TestNodeCommandHandler.js";
-import { dropWebRtcSessionTracking, invokeEndSession } from "../controller/webRtcSessionTracking.js";
+import { dropWebRtcSessionTracking, endedOnDevice, invokeEndSession } from "../controller/webRtcSessionTracking.js";
 import { VendorIds } from "../data/VendorIDs.js";
 import { ClusterMap, ClusterMapEntry } from "../model/ModelMapper.js";
 import { CommissioningRequest, InteractionSubscription } from "../types/CommandHandler.js";
@@ -74,10 +76,12 @@ import {
     ServerInfoMessage,
     SuccessResultMessage,
 } from "../types/WebSocketMessageTypes.js";
+import { writesTimed } from "../util/atomicWrite.js";
+import { withCleanupBudget } from "../util/deviceCleanupBudget.js";
 import { formatNodeId } from "../util/formatNodeId.js";
 import { MATTER_VERSION } from "../util/matterVersion.js";
 import { nodeIdTarget } from "../util/nodeIdClasses.js";
-import { ConfigStorage } from "./ConfigStorage.js";
+import { ConfigStorage, normalizeFabricLabel } from "./ConfigStorage.js";
 import { nextConnectionLogTag, nextConnectionOwnerId } from "./connectionIdentity.js";
 import {
     convertEventToWebSocket,
@@ -90,7 +94,7 @@ import {
 } from "./Converters.js";
 import { readRequestOf, subscribeRequestOf, subscriptionIdOf } from "./interactionArguments.js";
 import { serializeBatch } from "./serializeBatch.js";
-import { StartingSessionSignalling, unknownClientSessionKey } from "./startingSessionSignalling.js";
+import { iceCandidateSends, StartingSessionSignalling, unknownClientSessionKey } from "./startingSessionSignalling.js";
 import { WebSocketConnection } from "./WebSocketConnection.js";
 
 const logger = Logger.get("WebSocketControllerHandler");
@@ -111,7 +115,7 @@ function isIdentityConflict(error: unknown): boolean {
 /** Maximum number of events to keep in the history buffer */
 const EVENT_HISTORY_SIZE = 25;
 
-const SCHEMA_VERSION = 14;
+const SCHEMA_VERSION = 15;
 const MAX_INTERACTION_TIMEOUT_MS = Number.MAX_SAFE_INTEGER;
 /** The Timeout field of a Matter TimedRequest is a uint16. */
 const MAX_TIMED_REQUEST_TIMEOUT_MS = 0xffff;
@@ -180,8 +184,8 @@ const SEND_PROVIDER_ARG_KEY_SET: Record<keyof Required<ArgsOf<"send_webrtc_provi
 
 const SEND_PROVIDER_ARG_KEYS: readonly string[] = Object.keys(SEND_PROVIDER_ARG_KEY_SET);
 
-// Responses the debug log omits: large ones, and open_commissioning_window, whose setup passcode
-// nothing else redacts (redactSensitiveCommandFields covers request args only).
+// Responses the debug log omits: large ones, and open_commissioning_window, which answers with the
+// setup passcode and the pairing codes built from it.
 const skipMessageContentInLogFor = [
     "start_listening",
     "get_network_topology",
@@ -195,12 +199,6 @@ const skipMessageContentInLogFor = [
  */
 function commandArguments(args: unknown, command: string): Record<string, unknown> {
     return args === undefined || args === null ? {} : requireArgumentObject(args, command);
-}
-
-/** Normalize a requested fabric label: matter.js requires a non-empty label of 1-32 chars. */
-function normalizeFabricLabel(label: string | null): string {
-    const trimmed = label?.trim();
-    return (trimmed && trimmed !== "" ? trimmed : "HomeAssistant").substring(0, 32);
 }
 
 /**
@@ -297,6 +295,8 @@ export class WebSocketControllerHandler implements WebServerHandler {
     #fabricLabelOwner?: WebSocketConnection;
     /** Subscriptions opened with `subscribe`, keyed by {@link subscriptionKey}, each owned by the connection that opened it. */
     #interactionSubscriptions = new Map<string, OwnedSubscription>();
+    /** The ICE send of each open session still running, keyed by node, endpoint and session id. */
+    #openSessionIceSends = new Map<string, Promise<void>>();
 
     constructor(controller: MatterController, config: ConfigStorage, serverVersion: string) {
         this.#controller = controller;
@@ -1017,7 +1017,7 @@ export class WebSocketControllerHandler implements WebServerHandler {
                     result = await this.#handleBatchedDeviceCommands(args);
                     break;
                 case "send_webrtc_provider_command":
-                    result = await this.#handleSendWebRtcProviderCommand(args);
+                    ({ result, afterResponse } = await this.#handleSendWebRtcProviderCommand(args, startingSessions));
                     break;
                 case "camera_get_capabilities":
                     result = await this.#handleCameraGetCapabilities(args);
@@ -1042,6 +1042,9 @@ export class WebSocketControllerHandler implements WebServerHandler {
                     break;
                 case "write_attribute":
                     result = await this.#handleWriteAttribute(args);
+                    break;
+                case "write_atomic_attribute":
+                    result = await this.#handleWriteAtomicAttribute(args);
                     break;
                 case "interview_node":
                     result = await this.#handleInterviewNode(args);
@@ -1135,7 +1138,9 @@ export class WebSocketControllerHandler implements WebServerHandler {
             if (skipMessageContentInLogFor.includes(command)) {
                 logger.debug(`[${connId}] WebSocket response (${command})`, messageId);
             } else {
-                logger.debug(`[${connId}] WebSocket response (${command})`, messageId, result);
+                logger.debug(`[${connId}] WebSocket response (${command})`, messageId, () =>
+                    redactCommandResult(result),
+                );
             }
             return {
                 response: {
@@ -1153,7 +1158,7 @@ export class WebSocketControllerHandler implements WebServerHandler {
                 response: {
                     message_id: messageId ?? "",
                     error_code: errorCode,
-                    details: (err as Error).message,
+                    details: errorOf(err).message,
                     ...(status !== undefined && { status: status.code }),
                     ...(status?.clusterCode !== undefined && { cluster_status: status.clusterCode }),
                     ...(err instanceof ServerError && err.reason !== undefined && { reason: err.reason }),
@@ -1692,6 +1697,90 @@ export class WebSocketControllerHandler implements WebServerHandler {
         }));
     }
 
+    async #handleWriteAtomicAttribute(
+        args: ArgsOf<"write_atomic_attribute">,
+    ): Promise<ResponseOf<"write_atomic_attribute">> {
+        const {
+            node_id,
+            attribute_path,
+            value,
+            data_version,
+            skip_data_version_check,
+            ignore_data_version_mismatch,
+            timed_request_timeout_ms,
+            atomic_timeout_ms,
+        } = args;
+        const nodeId = this.#targetNodeId(node_id, "write_atomic_attribute");
+        const pathRefusal =
+            "write_atomic_attribute needs attribute_path as endpoint/cluster/attribute, each a number: an atomic write covers one attribute on one endpoint";
+        if (!isWellFormedPath(attribute_path, 3)) {
+            throw ServerError.invalidArguments(pathRefusal);
+        }
+        const { endpointId, clusterId, attributeId } = splitAttributePath(attribute_path);
+        if (endpointId === undefined || clusterId === undefined || attributeId === undefined) {
+            throw ServerError.invalidArguments(pathRefusal);
+        }
+        const clusterEntry = ClusterMap[clusterId];
+        const attributeModel = clusterEntry?.attributes[attributeId];
+        if (clusterEntry === undefined || attributeModel === undefined) {
+            throw ServerError.invalidArguments(`Attribute ${attributeId} on cluster ${clusterId} unknown`);
+        }
+        if (!attributeModel.quality.atomic) {
+            throw ServerError.invalidArguments(
+                `${clusterEntry.model.name}.${attributeModel.name} does not require atomic writes; use write_attribute`,
+            );
+        }
+        for (const [name, flag] of [
+            ["skip_data_version_check", skip_data_version_check],
+            ["ignore_data_version_mismatch", ignore_data_version_mismatch],
+        ] as const) {
+            if (flag !== undefined && flag !== null && typeof flag !== "boolean") {
+                throw ServerError.invalidArguments(`${name} must be true or false`);
+            }
+        }
+        const statesDataVersion = data_version !== undefined && data_version !== null;
+        if (skip_data_version_check === true) {
+            if (statesDataVersion) {
+                throw ServerError.invalidArguments(
+                    "write_atomic_attribute takes either data_version or skip_data_version_check, not both",
+                );
+            }
+        } else if (!isUint(data_version, 0xffff_ffff)) {
+            throw ServerError.invalidArguments(
+                "write_atomic_attribute needs data_version, the cluster's data version as `read` reports it (0 to 4294967295), or skip_data_version_check",
+            );
+        }
+        const statesTimeout = atomic_timeout_ms !== undefined && atomic_timeout_ms !== null;
+        if (statesTimeout && !(isUint(atomic_timeout_ms, 0xffff) && atomic_timeout_ms > 0)) {
+            throw ServerError.invalidArguments("atomic_timeout_ms must be an integer from 1 to 65535");
+        }
+        const timedInteractionTimeoutMs = timedRequestTimeoutArgument(timed_request_timeout_ms);
+        if (statesDataVersion && writesTimed(attributeModel, timedInteractionTimeoutMs)) {
+            throw ServerError.invalidArguments(
+                "write_atomic_attribute sends a timed write here, which needs skip_data_version_check instead of data_version",
+            );
+        }
+
+        const result = await this.#handlerFor(nodeId).handleWriteAtomicAttribute({
+            nodeId,
+            endpointId,
+            clusterId,
+            attributeId,
+            value,
+            dataVersion: statesDataVersion ? data_version : undefined,
+            ignoreDataVersionMismatch: ignore_data_version_mismatch === true,
+            timedInteractionTimeoutMs,
+            atomicTimeoutMs: statesTimeout ? Millis(atomic_timeout_ms) : undefined,
+        });
+        return [
+            {
+                Path: { EndpointId: result.endpointId, ClusterId: result.clusterId, AttributeId: result.attributeId },
+                Status: result.status ?? 0,
+                ...(result.clusterStatus !== undefined && { ClusterStatus: result.clusterStatus }),
+            },
+        ];
+    }
+
     async #handleGetVendorNames(args: ArgsOf<"get_vendor_names">): Promise<ResponseOf<"get_vendor_names">> {
         const { filter_vendors } = args;
 
@@ -1899,7 +1988,11 @@ export class WebSocketControllerHandler implements WebServerHandler {
         );
     }
 
-    async #handleSendWebRtcProviderCommand(args: unknown): Promise<ResponseOf<"send_webrtc_provider_command">> {
+    /** A new session's `webrtc_callback` events to this connection are held until the response is sent, so the client knows the id first. */
+    async #handleSendWebRtcProviderCommand(
+        args: unknown,
+        startingSessions: StartingSessionSignalling,
+    ): Promise<{ result: ResponseOf<"send_webrtc_provider_command">; afterResponse?: () => void }> {
         const argsObject = requireArgumentObject(args, "send_webrtc_provider_command");
         rejectUnknownKeys(argsObject, SEND_PROVIDER_ARG_KEYS, "send_webrtc_provider_command argument");
         const { command_name, payload } = argsObject;
@@ -1926,20 +2019,79 @@ export class WebSocketControllerHandler implements WebServerHandler {
                 commandName: command_name,
                 fields,
             });
-            return null;
+            return { result: null };
         }
-        const response = await this.#commandHandler.invokeWebRtcProviderCommand({
-            nodeId,
-            endpointId,
-            commandName: command_name,
-            fields,
-            // A managed session still holding the id is one the camera lost; its owner must stop getting the id's events.
-            sessionEstablishing: webRtcSessionId =>
-                this.#controller.cameraStreamsIfCreated?.sessionIdIssued(nodeId, endpointId, webRtcSessionId),
-        });
-        // Convert the matter.js response to WebSocket format the same way #handleDeviceCommand
-        // does for generic invokes (bytes, epochs, bitmaps, struct member filtering).
-        return this.#convertCommandDataToWebSocket(WebRtcTransportProvider.id, command_name, response);
+        const starting = startingSessions.begin(nodeId, endpointId);
+        let newSessionId: number | undefined;
+        try {
+            const response = await this.#commandHandler.invokeWebRtcProviderCommand({
+                nodeId,
+                endpointId,
+                commandName: command_name,
+                fields,
+                sessionEstablishing: webRtcSessionId => {
+                    // A managed session still holding the id is one the camera lost; its owner must stop getting the id's events.
+                    // Before the hold, which would otherwise hold that lost session's `camera_session_ended`.
+                    this.#controller.cameraStreamsIfCreated?.sessionIdIssued(nodeId, endpointId, webRtcSessionId);
+                    starting.established(webRtcSessionId);
+                    newSessionId = webRtcSessionId;
+                },
+            });
+            let result: ResponseOf<"send_webrtc_provider_command">;
+            try {
+                // Convert the matter.js response to WebSocket format the same way #handleDeviceCommand
+                // does for generic invokes (bytes, epochs, bitmaps, struct member filtering).
+                result = this.#convertCommandDataToWebSocket(WebRtcTransportProvider.id, command_name, response);
+            } catch (error) {
+                // The client gets an error and never learns the id, so the new session must not stay open.
+                if (newSessionId !== undefined) await this.#endUnreturnedSession(newSessionId, nodeId, endpointId);
+                throw error;
+            }
+            return {
+                result,
+                afterResponse: () => starting.release(this.#iceCandidatesProvider(nodeId, endpointId), () => undefined),
+            };
+        } catch (error) {
+            starting.drop();
+            throw error;
+        }
+    }
+
+    /**
+     * Ends a new session whose id the client never received, within the device cleanup budget; `NotFound` counts as
+     * ended. When `EndSession` fails otherwise, the session is abandoned instead: the next sweep ends it if the camera
+     * still lists it. Never throws.
+     */
+    async #endUnreturnedSession(webRtcSessionId: number, nodeId: NodeId, endpointId: EndpointNumber): Promise<void> {
+        const ended = await withCleanupBudget(
+            `ending WebRTC session ${webRtcSessionId} the client never received`,
+            () =>
+                endedOnDevice(
+                    invokeEndSession(
+                        () =>
+                            this.#commandHandler.handleInvoke({
+                                nodeId,
+                                endpointId,
+                                clusterId: WebRtcTransportProvider.id,
+                                commandName: "endSession",
+                                data: {
+                                    webRtcSessionId,
+                                    reason: WebRtcTransportDefinitions.WebRtcEndReason.OutOfResources,
+                                },
+                            }),
+                        () => dropWebRtcSessionTracking(this.#commandHandler, webRtcSessionId, nodeId, endpointId),
+                    ),
+                ),
+        );
+        if (ended !== undefined) return;
+        try {
+            await this.#commandHandler.abandonWebRtcSession(webRtcSessionId, nodeId, endpointId);
+        } catch (error) {
+            logger.warn(
+                `Could not abandon WebRTC session ${webRtcSessionId} on node ${formatNodeId(nodeId)} endpoint ${endpointId}:`,
+                error,
+            );
+        }
     }
 
     /** Answers `null`: the cluster defines no response payload. */
@@ -1960,7 +2112,9 @@ export class WebSocketControllerHandler implements WebServerHandler {
 
     /**
      * Answers `null` once the candidates were sent. With a `client_session_key` whose start is unanswered,
-     * that is after the start's response.
+     * that is after the start's response. Candidates that do not fit one Matter message go out in several
+     * invokes, each tried; the command answers the first failure. With a key, each invoke goes out only while
+     * the key still names the session, as for queued candidates.
      */
     async #handleCameraProvideIceCandidates(
         args: unknown,
@@ -1969,8 +2123,22 @@ export class WebSocketControllerHandler implements WebServerHandler {
     ): Promise<ResponseOf<"camera_provide_ice_candidates">> {
         const { nodeId, endpointId, session, candidates, fieldsFor } = parseIceCandidatesArgs(args);
         const provide = this.#iceCandidatesProvider(nodeId, endpointId);
+        const provideAll = async (webRtcSessionId: number, throwIfRenamed: () => void) => {
+            let failure: { error: unknown } | undefined;
+            for (const send of iceCandidateSends(candidates, candidate => candidate)) {
+                try {
+                    throwIfRenamed();
+                    await provide(fieldsFor(webRtcSessionId, send));
+                } catch (error) {
+                    failure ??= { error };
+                }
+            }
+            if (failure !== undefined) throw failure.error;
+        };
         if ("webRtcSessionId" in session) {
-            await provide(fieldsFor(session.webRtcSessionId));
+            await this.#inSessionOrder(nodeId, endpointId, session.webRtcSessionId, () =>
+                provideAll(session.webRtcSessionId, () => {}),
+            );
             return null;
         }
         const { clientSessionKey } = session;
@@ -1979,10 +2147,42 @@ export class WebSocketControllerHandler implements WebServerHandler {
             await queued;
             return null;
         }
-        const webRtcSessionId = this.#trackedSessionId(nodeId, endpointId, ownerId)(clientSessionKey);
+        const trackedSessionId = this.#trackedSessionId(nodeId, endpointId, ownerId);
+        const webRtcSessionId = trackedSessionId(clientSessionKey);
         if (webRtcSessionId === undefined) throw unknownClientSessionKey(clientSessionKey, nodeId, endpointId);
-        await provide(fieldsFor(webRtcSessionId));
+        await this.#inSessionOrder(nodeId, endpointId, webRtcSessionId, () =>
+            provideAll(webRtcSessionId, () => {
+                if (trackedSessionId(clientSessionKey) !== webRtcSessionId) {
+                    throw unknownClientSessionKey(clientSessionKey, nodeId, endpointId);
+                }
+            }),
+        );
         return null;
+    }
+
+    /**
+     * Runs `send` after the previous ICE send for the same open session settled, so the invokes of one command
+     * are never interleaved with another command's and candidates reach the camera in the order the commands
+     * came. Sends for other sessions are not held.
+     */
+    async #inSessionOrder(
+        nodeId: NodeId,
+        endpointId: EndpointNumber,
+        webRtcSessionId: number,
+        send: () => Promise<void>,
+    ): Promise<void> {
+        const key = `${nodeId}/${endpointId}/${webRtcSessionId}`;
+        const previous = this.#openSessionIceSends.get(key);
+        const current = (async () => {
+            await previous?.catch(() => {});
+            await send();
+        })();
+        this.#openSessionIceSends.set(key, current);
+        try {
+            await current;
+        } finally {
+            if (this.#openSessionIceSends.get(key) === current) this.#openSessionIceSends.delete(key);
+        }
     }
 
     #trackedSessionId(nodeId: NodeId, endpointId: EndpointNumber, ownerId: string) {
@@ -2164,7 +2364,7 @@ export class WebSocketControllerHandler implements WebServerHandler {
         try {
             await this.#config.setWifiCredentials(id ?? ConfigStorage.DEFAULT_CREDENTIAL_ID, ssid, credentials);
         } catch (e) {
-            throw ServerError.invalidArguments(e instanceof Error ? e.message : String(e));
+            throw ServerError.invalidArguments(errorOf(e).message);
         }
         await this.#safeBroadcastServerInfo();
         return {};
@@ -2181,7 +2381,7 @@ export class WebSocketControllerHandler implements WebServerHandler {
         try {
             await this.#config.setThreadCredentials(credId, dataset);
         } catch (e) {
-            throw ServerError.invalidArguments(e instanceof Error ? e.message : String(e));
+            throw ServerError.invalidArguments(errorOf(e).message);
         }
         if (this.#controller.threadDiagnosticsEnabled) {
             registerThreadCredentialsFromHex(this.#controller.credentials, dataset, `set_thread_dataset:${credId}`);
@@ -2447,19 +2647,16 @@ export class WebSocketControllerHandler implements WebServerHandler {
             clusterData = ClusterMap[clusterId];
         }
 
-        if (clusterData === undefined || clusterData.commands[commandName.toLowerCase()] === undefined) {
+        // Looked up the way the invoke resolved the command, so a snake_case name finds its response model.
+        const command = clusterData?.commands[camelize(commandName).toLowerCase()];
+        if (clusterData === undefined || command === undefined) {
             logger.warn(
                 `Cluster ${clusterId} does not have command ${commandName}. Do not convert data to WebSocket format`,
-                value,
             );
             return {};
         }
 
-        return convertMatterToWebSocketNameBased(
-            value,
-            clusterData.commands[commandName.toLowerCase()]!.responseModel,
-            clusterData.model,
-        );
+        return convertMatterToWebSocketNameBased(value, command.responseModel, clusterData.model);
     }
 
     /**

@@ -102,6 +102,7 @@ new MatterClient(url: string, options?: WebSocketFactory | ConnectionOptions)
 | `batchedDeviceCommands(nodeId, commands, options?)` | Send several commands to one node in a single InvokeRequest and get one result per command; `options` takes `timedRequestTimeoutMs`, `interactionTimeoutMs` and `timeout` (schema 14) |
 | `readAttribute(nodeId, attributePath, timeout?, fabricFiltered?)` | Read one or more attributes by path |
 | `writeAttribute(nodeId, attributePath, value, options?)` | Write an attribute value; `*` as the endpoint writes all endpoints of the node that have it, `options` takes `timedRequestTimeoutMs` (schema 14) and `timeout`, or pass a number for `timeout` alone |
+| `writeAtomicAttribute(nodeId, attributePath, value, dataVersion, options?)` | Write an attribute that requires atomic writes, such as the thermostat presets; the server runs the whole atomic write. `dataVersion` is the cluster's data version from `read`; `options` takes `skipDataVersionCheck` (with `dataVersion` `undefined`), `ignoreDataVersionMismatch`, `timedRequestTimeoutMs`, `atomicTimeoutMs` and `timeout` (schema 15) |
 | `read(args)`                                                            | Matter Read with full control over the request (schema 14)                                                                                                                                                                                     |
 | `subscribe(args, listener)`                                             | Open a subscription owned by this connection; the result carries the first report, `listener.report` gets the later ones and `listener.ended` its end, also when the connection is lost (schema 14, server with `--disable-auto-subscription`) |
 | `unsubscribe(nodeId, subscriptionId)`                                   | End a subscription opened with `subscribe` (schema 14, server with `--disable-auto-subscription`)                                                                                                                                              |
@@ -113,7 +114,7 @@ new MatterClient(url: string, options?: WebSocketFactory | ConnectionOptions)
 | `setThreadOperationalDataset(dataset)`                                  | Set Thread dataset for commissioning                                                                                                                                                                                                           |
 | `checkNodeUpdate(nodeId)`                                               | Check for firmware updates                                                                                                                                                                                                                     |
 | `updateNode(nodeId, version)`                                           | Start firmware update                                                                                                                                                                                                                          |
-| `uploadOtaFile(file)`                                                   | Store a local `.ota` firmware image on the server (schema 13+)                                                                                                                                                                                 |
+| `uploadOtaFile(file)`                                                   | Store a local `.ota` firmware image on the server (schema 13+); needs a server with `--enable-test-net-dcl`                                                                                                                                                 |
 | `addEventListener(event, callback)`                                     | Listen for events; returns an unsubscribe function                                                                                                                                                                                             |
 
 #### Events
@@ -241,6 +242,7 @@ What a logged line may contain is decided by the shape of the value wherever pos
 Secrets are masked:
 
 - **Outgoing arguments, by field name.** Setup codes and passcodes, Wi-Fi passphrases, Thread operational datasets, symmetric key material and PINs are masked at any depth under `args`, with case and separators in the field name ignored. This name list applies to outgoing arguments only, because several of its names mean something harmless in a response. Structure nested more than eight levels deep under `args` is masked as a whole.
+- **Incoming responses, by field name.** The response fields the Matter model marks secret are masked: Thread operational datasets, the Wi-Fi Network Management passphrase, PINs, group epoch keys and the passcode verifier of Commissioner Control. A null value is logged as null. This is a separate list, so a Door Lock user's `credentials` list and an Aliro public key stay readable.
 - **Both directions, by shape.**
     - An ICE server's `username` and `credential` are masked wherever they sit under a member that names a list of ICE servers: `ice_servers` on `camera_start_stream` and on a `webrtc_callback` offer, or `ICEServers` in a `send_webrtc_provider_command` or `device_command` payload. The member name is matched with case and all separators removed, the widest rule the server uses to match a payload key to a field. An entry that names no URL is masked too.
     - The `a=ice-ufrag` and `a=ice-pwd` values inside an `sdp` are masked wherever the SDP appears. A `webrtc_callback` offer carries the camera's own. The rest of the SDP is logged unchanged: the DTLS fingerprint, the codecs and the directions are what a failed session is diagnosed from.
@@ -250,7 +252,7 @@ Bulk content in incoming messages is logged as its length. A string longer than 
 - Outgoing arguments, whatever their length: they are the record of what the caller asked for.
 - A string nested more than eight levels deep in an incoming message, which the walk does not reach.
 
-`redactSensitiveCommandFields` (outgoing commands) and `redactIncomingMessage` (incoming frames) are exported for a consumer that does its own logging.
+`redactSensitiveCommandFields` (outgoing commands), `redactIncomingMessage` (incoming frames) and `redactCommandResult` (a command's result, as the server logs it) are exported for a consumer that does its own logging.
 
 ### Other Exports
 
@@ -282,6 +284,8 @@ import {
     // Utilities
     toBigIntAwareJson,
     parseBigIntAwareJson,
+    createNodeDump, // a node as the diagnostics dump import_test_node reads, identifying attributes redacted
+    REDACTED, // the value createNodeDump writes for a redacted attribute
 
     // WebSocket types
     WebSocketLike,
@@ -356,7 +360,7 @@ const stream = await client.sendCommand("camera_start_stream", 14, {
 });
 ```
 
-This gets the best video stream the camera can serve, within what the offer can decode and within the camera's free encoder capacity. A stream already on the camera is reused when it fits. A browser's offer (H.264 level 3.1) gets at most 1280x720. Audio is added when the camera can serve it; otherwise `audio` is `null` and the session still opens. When the camera is full, the server may deallocate a stream nothing references, possibly another controller's (see `allow_eviction` below). Without `sdp` the server sends `SolicitOffer` and the camera writes the offer.
+This gets the best video stream the camera can serve, within what the offer can decode and within the camera's free encoder capacity. A stream already on the camera is reused when it fits. A browser's offer (H.264 level 3.1) gets at most 1280x720, unless `video.max_resolution` states a larger size. Audio is added when the camera can serve it; otherwise `audio` is `null` and the session still opens. When the camera is full, the server may deallocate a stream nothing references, possibly another controller's (see `allow_eviction` below). Without `sdp` the server sends `SolicitOffer` and the camera writes the offer.
 
 **More control.** The optional arguments:
 

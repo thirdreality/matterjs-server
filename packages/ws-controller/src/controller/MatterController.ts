@@ -367,7 +367,8 @@ export class MatterController {
             ? { url: this.#env.vars.string("dcl.testurl") }
             : undefined;
         const fetchTestCertificates = this.#env.vars.get("dcl.fetchtestcertificates", true);
-        const fetchGithubCertificates = this.#env.vars.get("dcl.fetchgithubcertificates", true);
+        // The seed contains the GitHub dev certificates; fetching them uses up GitHub's API limit of 60 requests per hour per IP
+        const fetchGithubCertificates = this.#env.vars.get("dcl.fetchgithubcertificates", this.#disableDclSeed);
 
         // Register DCL services on the root environment; DclBehavior picks them up.
         // When seeding is enabled (default), pre-populate from the bundled offline snapshot so
@@ -376,8 +377,8 @@ export class MatterController {
         // Test PAA roots/CD signers are always loaded (fetchTestCertificates, unless turned off by ENV
         // variables). Trust is gated separately via acceptTestCertificates: a test device is only
         // commissioned when enableTestNetDcl is set; otherwise the attestation validator reports
-        // TrustedAsTestCertificate and onAttestationFailure rejects with an actionable hint instead of
-        // an opaque PaaNotTrusted.
+        // TrustedAsTestCertificate and onAttestationFailure rejects with an actionable hint (when no other check
+        // fails) instead of an opaque PaaNotTrusted.
         const trustTestCertificates = this.#enableTestNetDcl;
         if (this.#disableDclSeed) {
             new DclCertificateService(this.#env.root, {
@@ -437,6 +438,7 @@ export class MatterController {
                 threadDiagnosticsEnabled: !this.#threadDiagnosticsDisabled,
                 customClusterPollInterval: this.#customClusterPollInterval,
                 disableAutoSubscription: this.#disableAutoSubscription,
+                testNetDclEnabled: this.#enableTestNetDcl,
             });
 
             this.#commandHandler.events.started.once(async () => {
@@ -453,7 +455,7 @@ export class MatterController {
                 this.#trackBackgroundInit(this.vendorInfoService(), "Vendor info preload failed");
                 // initPromises.push(this.certificateService()); // postponed to commissioning needs
 
-                if (!this.#disableOtaProvider && this.#enableTestNetDcl) {
+                if (this.localOtaImagesEnabled) {
                     initPromises.push(this.#enableTestOtaImages());
                 }
 
@@ -501,6 +503,11 @@ export class MatterController {
     /** False when the OTA provider (and with it firmware upload) is disabled via `disableOtaProvider`. */
     get otaEnabled(): boolean {
         return !this.#disableOtaProvider;
+    }
+
+    /** True when the OTA provider runs with test images allowed, without which it serves no local image. */
+    get localOtaImagesEnabled(): boolean {
+        return !this.#disableOtaProvider && this.#enableTestNetDcl;
     }
 
     /** Reservations and staging for the two-step OTA upload (`initiate_ota_upload`, then HTTP POST). */

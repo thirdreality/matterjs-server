@@ -6,6 +6,107 @@ This page shows a detailed overview of the changes between versions without the 
 	Placeholder for the next version (at the beginning of the line):
 	## **WORK IN PROGRESS**
 -->
+## 1.6.2 (2026-12-17)
+
+- Enhancement: Update matter.js to 0.18.2
+    - The env var `MATTER_LOG_FORMAT` also accepts `json`: each console log message is written as one line of JSON
+    - Several optimizations and fixes
+- Enhancement: (@lboue) Dashboard: The User Label cluster has its own panel to add, edit and remove labels
+- Enhancement: (@lboue) Dashboard: The node label of a bridged device can be edited in its Bridged Device Basic Information panel
+- Enhancement: (@lboue) Dashboard: The Water Heater Mode cluster has its own panel that shows the current mode and changes it
+- Enhancement: (@lboue) Dashboard: The Commodity Tariff panel shows the current and next price and the schedules of today and tomorrow also for a device that only reports its tariff calendar, and shows friendly credit, auxiliary load, peak period and power threshold of the current and next period
+- Enhancement: (@fuxiaoming-lumi) The Aqara lighting custom cluster (0x115ffc0f) follows revision 10 of the Aqara manufacturer extension: brightness limits, built-in and user-defined effects, the current effect, music sync, LED grid, installation and color temperature mode attributes, the effect commands and the features are added. `AqaraLedStripCluster` is renamed to `AqaraLightingCluster`, `musicSyncEnabled` is renamed to `enableMusicSync`, and `musicSyncEffect` values now start with `Undefined` (0). The `effectData` octet string layout is `packages/custom-clusters/docs/aqara-lighting-effect-data.md`
+- Enhancement: (@lboue) Dashboard: The Thermostat panel can create, edit, remove and activate schedules
+- Enhancement: (@lboue) Dashboard: The Electrical Grid Conditions cluster has its own panel showing whether local generation is available, and the current and forecast carbon intensity and level of the grid and of the premises
+- Enhancement: Dashboard: Every node page has an "Export node" button. It saves the node as a file that the "Import node" button on the server page loads as a test node, like a Home Assistant diagnostics download
+- Enhancement: Dashboard: The node list has a search field that filters the nodes by name, node ID (decimal or hex), vendor, product or serial number while you type. The search is kept in the URL (`?q=`), so a filtered list can be bookmarked
+- Enhancement: (@lboue) Adds Apple's manufacturer attributes of the Thermostat cluster, which back the Adaptive Temperature feature of Apple Home, to the custom cluster definitions
+- Enhancement: A camera stream for a browser can be larger than the browser's stated decoding level allows (H.264 level 3.1, at most 1280x720): a larger `max_resolution` raises that limit, at the frame rate the level allows
+- Enhancement: Dashboard: the camera resolution picker also lists the sizes the camera states for its streams
+- Enhancement: When a camera refuses a video size, the server also tries the stream sizes the camera states between the halved sizes, so a 1440p request on a camera that states 1080p and 360p gets 1080p
+- Enhancement: Adds the five custom clusters that Heiman published: temperature and humidity (offsets, dew point, heat index, thresholds), smoke and CO (particle type), indicator lights, sound (volume, siren, mute) and system settings (Do Not Disturb, diagnostics, child device joining)
+- Enhancement: (@BryanH1128) Adds the custom clusters of the Zimi Smarter Switch and Smarter Power Point (button colors and brightness, proximity, child lock and auto-off) to the custom cluster definitions
+- Adjustment: `send_webrtc_provider_command` with `ProvideOffer` or `SolicitOffer` now sends the new session's `webrtc_callback` events to the sending connection only after the command's response, like `camera_start_stream`, so the client knows the session id first
+- Fix: Nodes that an older server version stored as disabled are enabled on every start. Before, the server did this only once, so a node that was missed then was never connected and stayed unavailable
+- Fix: A group command with the name of a response command, such as `addGroupResponse`, is refused as an invalid argument instead of failing with an unknown error
+- Fix: A camera's WebRTC offer or answer that arrives before the camera's response to the request that opens the stream is no longer refused
+- Fix: When every camera encoder is held by streams the server cannot free, a camera stream start asks the camera once and then uses an existing stream or fails with no capacity, instead of sending up to 32 requests that can narrow another controller's stream
+- Fix: `camera_provide_ice_candidates` with many candidates for an open camera session sends them to the camera in several messages that each fit, as it already did for a session that is still starting
+- Fix: Dashboard: the camera live view now uses the connection candidates a camera sends before its answer
+- Fix: A camera stream for a browser stays within the decoding level the browser states, such as H.264 level 3.1, also when the frame size is not a multiple of 16 pixels (8 for H.265), as with a 4:3 image sensor
+- Fix: Dashboard: the Node Label field no longer jumps back to the stored label while you type it, and the panel stays visible (read only) while the node is offline
+- Fix: `device_command` and `batched_device_commands` with a `command_name` in snake_case return the command's response instead of an empty object, and no longer write the raw response to the warning log
+- Fix: The debug logs of the server and the TypeScript client mask secrets in command responses: Thread datasets, Wi-Fi passphrases, PINs, group keys and passcode verifiers
+- Fix: (@lboue) Dashboard: Thermostat schedule and preset handles made of readable text, such as `eco`, are shown as text instead of hex
+- Fix: The server no longer downloads the development certificates from the connectedhomeip GitHub repository at startup and in the daily update, because the bundled DCL data already contains them. This used up the GitHub API limit of 60 requests per hour that all devices on the network share. Set the env var `MATTER_DCL_FETCHGITHUBCERTIFICATES=true` to download them again, e.g. for a development certificate added after the bundled DCL data was built
+
+## 1.6.1 (2026-11-25)
+
+- Enhancement: Update matter.js to 0.18.1 and the bundled DCL data to 2026.11.24
+    - When a device stops sending the rest of an update, the server sets up a new subscription instead of keeping incomplete device data
+    - Device events that arrive before the device's data was read are no longer lost
+- Adjustment: Aqara occupant location targets report `dynPnts`, `mmsPnts` and `trackingState` (dynamic points, micro-motion points and tracker diagnostics) instead of `targetZCoordinate`, `targetVelocity` and `targetSignalToNoiseRatio`, which did not match what current firmware sends. Firmware 1.1.8.2 reports a grid index, an activity value and a fall flag in these fields. The posture value `Undefined` is renamed to `Unknown`, and the new value `SuspectedFall` is added
+- Adjustment: `@matter-server/ble-proxy` library: a `ProxyBleChannel` is created with `ProxyBleChannel.open()` (the constructor is private), and `markDisconnected()` is removed. Failures of the proxy connection are reported as `BleProxyClientDisconnectedError` and `BleProxyCommandTimeoutError`, and `BleProxyCommandError` is now a `BleError`
+- Fix: Ensure that node data are updated when global attribute (like features) change
+- Fix: The Thread network graph spreads densely meshed routers apart again instead of drawing them on top of each other
+- Fix: With the BLE proxy, the Bluetooth connection to a device is now closed once commissioning ends, instead of staying open until the device or the proxy drops it
+- Fix: With the BLE proxy, commissioning notices a lost Bluetooth connection right away instead of waiting for a timeout
+- Fix: With the BLE proxy Python client (`matter-ble-proxy`) on Linux with BlueZ 5.62 or newer, commissioning sends Bluetooth packets as large as the connection allows instead of always 20 bytes. This needs the updated `matter-ble-proxy` package on the proxy side
+- Fix: With the BLE proxy, when a device does not answer large Bluetooth packets, commissioning continues on the same connection with the smallest packet size, as it already does without the proxy
+- Fix: With the BLE proxy, a commissioning attempt that is cancelled while it connects over Bluetooth now closes that Bluetooth connection, and stopping the server closes the open ones and the ones still being opened
+- Fix: With the BLE proxy, a proxy command that gets no answer now fails after 60 seconds instead of waiting forever
+- Fix: With the BLE proxy, a failed Bluetooth connection no longer cancels commissioning attempts over the network that run at the same time
+- Fix: The example Noble BLE proxy client applies the `connect` timeout to connecting and service discovery together, and disconnects a device that connects only after the timeout
+
+## 1.6.0 (2026-11-14)
+
+- Important (Fix): Uploading an OTA firmware file requires `--enable-test-net-dcl`, because the OTA provider only serves local images to a node while test images are allowed. Without it, `initiate_ota_upload` fails instead of storing an image that no node can download
+- Feature: The new `write_atomic_attribute` command writes attributes that a device only accepts inside an atomic write, such as the thermostat presets. The dashboard's thermostat preset editor uses it. This needs WebSocket schema 15 — see [WebSocket API schema changelog](docs/websocket-api-schema-changelog.md)
+- Enhancement: Update matter.js to the latest 0.18.1 nightly
+    - After a failed commissioning attempt, the device can be added again right away instead of only after a waiting time
+    - Adding a device over Bluetooth fails faster when the Bluetooth connection drops, and then tries the device's other connection paths instead of giving up
+    - Adding a device is refused when its Matter certification was not signed by the CSA (the Matter standards body) or when it answers with invalid security data
+    - A device that changed its IP address is found again sooner
+    - The server notices when the network addresses of the computer it runs on change, so devices keep finding it
+    - Device updates stay reliable in more cases: a broken subscription is set up again sooner, battery-powered devices are kept up to date with the correct timing, and lost message confirmations no longer make a device drop its connection
+    - The server no longer needs minutes at startup or shutdown after it ran for a long time, and no longer loses recent changes after a crash
+    - Devices that describe their own structure incompletely show all their parts again
+    - Logs no longer show Thread and Wi-Fi network credentials, setup passcodes or keys
+    - A firmware update that failed device-side is not offered to the device again by the server for 24 hours; `update_node` starts it again right away
+    - `update_node` answers right after the update is offered to the device, instead of waiting
+    - mDNS statistics are logged as debug loglevel or info if MATTER_MDNS_STATISTICS=1 is set
+- Enhancement: (@lboue) Dashboard: The Commodity Price cluster has its own panel showing the current price per unit, the price level and the price forecast
+- Enhancement: (@lboue) Dashboard: The Zone Management cluster has its own panel listing zones and triggers, with forms to create, edit and remove user-defined zones and to set and remove triggers on Motion zones.
+- Enhancement: (@lboue) Dashboard: The Camera AV Stream Management cluster has its own panel to mute the microphone and speaker and to change HDR, night vision, the status light and the soft privacy modes. It also shows the hard privacy switch and the number of allocated streams, and lists only what the camera supports
+- Enhancement: (@lboue) Dashboard: The Occupancy Sensing cluster has its own panel showing whether the area is occupied, the sensor types, and the hold time with its limits
+- Enhancement: (@lboue) Dashboard: The Power Source cluster has its own panel showing status, the wired or battery readings, charge state, replacement description and active faults
+- Enhancement: (@lboue) Dashboard: The Ambient Context Sensing cluster has its own panel showing detection state, detected and supported context types, object counting and predicted activity
+- Enhancement: (@lboue) Dashboard: The Fixed Label and User Label clusters show their labels as "Label: Value" chips. Entries that cannot be decoded are marked as errors
+- Enhancement: (@fuxiaoming-lumi) The Aqara ambient sensing custom clusters follow revision 2 of the Aqara manufacturer extension: zone and target structs use the field names and types of the extension, and the missing attributes, commands, events and features are added. `AqaraRadarSensingUnionCluster` is renamed to `AqaraAmbientSensingUnionCluster`
+- Enhancement: Dashboard: The "Share device" dialog has a button to copy the setup code, also when the dashboard is opened over plain HTTP
+- Enhancement: Dashboard: Pressing Enter in the share/pairing code, Thread dataset, node label, fabric label and ACL node id fields submits them, the same as clicking the button next to them
+- Enhancement: With the test-net DCL option enabled, a device that does not report the vendor or product id its Certification Declaration is checked against is commissioned and a notice is logged. Without the option, the refusal names the failed checks and points to the option when it would accept the device
+- Enhancement: The Docker image is about 250 MB smaller. Installing `matter-server` from npm no longer installs the packages the dashboard only needs to build its web bundle
+- Enhancement: (@luukvisser) The Docker image carries the standard OCI labels (version, source commit, source repository, license and more), so update checkers and `docker image inspect` can see which release an image is
+- Adjustment: `write_attribute` to a specific endpoint without `timed_request_timeout_ms` sends a value outside the attribute's constraints (range, length, allowed values, list size) to the device, which decides, and reports the device's status, as timed and wildcard writes already did. Before, the server refused such a value before sending it
+- Fix: `update_node` fails with `UpdateError` when the device cannot take the update, for example because it already runs this or a newer version, instead of with an unknown error
+- Fix: After a firmware update fails, checking the node for updates asks the update provider again instead of returning the update found before
+- Fix: Event timestamps use the device time that matter.js resolves from each report, in node events and in read results, also for events the server could not resolve before
+- Fix: A device that fails an attestation check the test-net DCL option does not cover is refused with the names of the failed checks, instead of only the hint to enable that option, which would not have helped
+- Fix: `write_attribute` refuses an entry of another fabric in a fabric-scoped list such as the ACL or Binding before anything is sent, with CONSTRAINT_ERROR, or `InvalidArguments` for a wildcard endpoint or a group. Before, a timed, wildcard or group write stored such an entry on the node as an entry of the server's fabric. A FabricIndex of 0 or null, the default of the CHIP Python cluster classes, counts as the server's fabric
+- Fix: The server pings the clients of its WebSocket API every 30 seconds, so proxies and remote access relays no longer close idle connections; a client that stops answering is disconnected
+- Fix: The dashboard reconnects once on its own when the connection drops, and shows the "Connection lost" page only when that attempt fails
+- Fix: Dashboard: The Device Energy Management, Commodity Tariff and Meter Identification panels no longer show for a cluster whose attributes the device removed
+- Fix: Dashboard: The "Copy URL with dev enabled" button in the Settings dialog works when the dashboard is opened over plain HTTP, and shows whether the copy worked
+- Fix: ws-client: `connect()` and `startListening()` fail when the server closes the connection before it is ready, instead of never returning
+- Fix: Setting the fabric label to the value it already has, as Home Assistant does on every restart, no longer sends the label to every node again
+- Fix: Yeelight: an `updateTopology` request with a module type above 3 is refused before it is sent, so the lamp no longer fails every later read of `cubeTopology`
+- Fix: Dashboard: In the WiFi network graph, a selected device or access point shows its selected icon right away and loses it on deselect; its connections stay highlighted when device data updates, and keep their signal colors after deselect
+- Fix: Dashboard: When the selected node is removed from the Thread or WiFi network graph, the selection and the details panel are cleared, instead of the graph staying dimmed with the panel open
+- Fix: Dashboard: the Thread and WiFi network graphs no longer keep rotating after they settle or after a node is clicked
+- Fix: A fabric label with accented or non-Latin characters is cut to the 32 bytes a device accepts, also one stored by an earlier version
+- Fix: Dashboard: Node labels, fabric labels and camera preset names are checked against 32 bytes instead of 32 characters
+
 ## 1.5.5 (2026-10-24)
 
 - Fix: (@lanthaler) Renamed custom cluster `AqaraLedStripT2Cluster` to `AqaraLedStripCluster` as other Aqara LED devices expose the same cluster as well.

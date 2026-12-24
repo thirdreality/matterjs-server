@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { CameraAvStreamManagement } from "@matter/main/clusters/camera-av-stream-management";
 import { StreamUsage } from "@matter/main/types";
 import type {
     AllocatedAudioStream,
@@ -113,6 +114,63 @@ function scaleToPixels(resolution: Resolution, maxPixels: number): Resolution {
     return { width: even(resolution.width), height: even(resolution.height) };
 }
 
+/**
+ * The side length a coded frame is a whole multiple of. The offer's frame-size and pixel-rate limits count the
+ * coded frame: H.264 MaxFS and MaxMBPS count 16x16 macroblocks (ITU-T H.264 Annex A, Table A-1); H.265 MaxLumaPs
+ * and MaxLumaSr count the coded picture (ITU-T H.265 §A.4.1), whose sides are multiples of MinCbSizeY, which is
+ * at least 8 (§7.4.3.2.1). For H.265, 8 is a lower bound: an encoder with a larger MinCbSizeY codes a larger frame.
+ */
+function codedBlockSize(codec: number): number {
+    switch (codec) {
+        case CameraAvStreamManagement.VideoCodec.H264:
+            return 16;
+        case CameraAvStreamManagement.VideoCodec.Hevc:
+            return 8;
+        default:
+            return 1;
+    }
+}
+
+/** The frame size the offer's limits are compared with: each side rounded up to {@link codedBlockSize}. */
+function codedPixels(resolution: Resolution, codec: number): number {
+    const block = codedBlockSize(codec);
+    const coded = (value: number) => Math.ceil(value / block) * block;
+    return coded(resolution.width) * coded(resolution.height);
+}
+
+/**
+ * {@link scaleToPixels}, then, while the coded frame is still too large, one side lowered to the block boundary
+ * below it. The step chosen keeps `floor` if one does, then fits if one does, then keeps the larger frame. Returns
+ * the last frame tried when no side has a block left to give up.
+ */
+function scaleToCodedPixels(
+    resolution: Resolution,
+    maxPixels: number,
+    codec: number,
+    floor: Resolution | undefined,
+): Resolution {
+    const block = codedBlockSize(codec);
+    const boundaryBelow = (value: number) => (Math.ceil(value / block) - 1) * block;
+    const keepsFloor = (step: Resolution) => floor === undefined || fitsUnder(floor, step);
+    const fits = (step: Resolution) => codedPixels(step, codec) <= maxPixels;
+    let scaled = scaleToPixels(resolution, maxPixels);
+    while (!fits(scaled)) {
+        const steps = [
+            { width: boundaryBelow(scaled.width), height: scaled.height },
+            { width: scaled.width, height: boundaryBelow(scaled.height) },
+        ].filter(step => step.width > 0 && step.height > 0);
+        const next = steps.sort(
+            (a, b) =>
+                Number(keepsFloor(b)) - Number(keepsFloor(a)) ||
+                Number(fits(b)) - Number(fits(a)) ||
+                pixels(b) - pixels(a),
+        )[0];
+        if (next === undefined) return scaled;
+        scaled = next;
+    }
+    return scaled;
+}
+
 /** Clamp `resolution` under `ceiling` on each dimension; `VideoStreamAllocate` checks width and height separately. */
 function clampDown(resolution: Resolution, ceiling: Resolution): Resolution {
     return {
@@ -132,14 +190,40 @@ function fitsUnder(resolution: Resolution, ceiling: Resolution): boolean {
     return resolution.width <= ceiling.width && resolution.height <= ceiling.height;
 }
 
-/** Can be 0; must not be rounded up, since it is a decode ceiling. */
-function offerFrameRateCeiling(limits: VideoCodecLimits, resolution: Resolution): number | undefined {
+/** Counted on the coded frame ({@link codedPixels}). Can be 0; must not be rounded up: it is a decode ceiling. */
+function offerFrameRateCeiling(limits: VideoCodecLimits, codec: number, resolution: Resolution): number | undefined {
     const ceilings = new Array<number>();
     if (limits.maxPixelsPerSecond !== undefined) {
-        ceilings.push(Math.floor(limits.maxPixelsPerSecond / pixels(resolution)));
+        ceilings.push(Math.floor(limits.maxPixelsPerSecond / codedPixels(resolution, codec)));
     }
     if (limits.maxFrameRate !== undefined) ceilings.push(limits.maxFrameRate);
     return ceilings.length === 0 ? undefined : Math.min(...ceilings);
+}
+
+/**
+ * The offer's limits as they bound a request. A caller-stated `max_resolution` above the offer's frame size
+ * raises that frame size to the stated one: browsers offer H.264 level 3.1 (at most 1280x720) and usually decode
+ * larger frames, so the caller decides how large a frame it shows. The pixel rate rises with it, so the stated
+ * size keeps the frame rate the offer allows at its own frame size. Returns `limits` itself when nothing is
+ * raised.
+ */
+export function requestVideoLimits(
+    limits: SelectedVideoCodecLimits,
+    hints: VideoHints | undefined,
+): SelectedVideoCodecLimits {
+    const { maxPixels, maxPixelsPerSecond } = limits;
+    if (hints?.maxResolution === undefined || maxPixels === undefined || maxPixels <= 0) return limits;
+    const stated = codedPixels(hints.maxResolution, limits.codec);
+    if (stated <= maxPixels) return limits;
+    return {
+        ...limits,
+        maxPixels: stated,
+        ...(maxPixelsPerSecond === undefined
+            ? {}
+            : {
+                  maxPixelsPerSecond: Math.floor((maxPixelsPerSecond * stated) / maxPixels),
+              }),
+    };
 }
 
 /**
@@ -165,6 +249,8 @@ export interface VideoPlan {
      * empty when the caller states `min_bit_rate`, which is then every window's floor.
      */
     readonly bitRatePoints: readonly RateDistortionPoint[];
+    /** The codec's trade-off point sizes; frame size steps include those between the ceiling and the second halving. */
+    readonly frameSizes: readonly Resolution[];
     /**
      * See {@link certificationWindow}; undefined without a trade-off point for the codec, when the
      * caller's or the offer's bit rate bounds exclude that point's bit rate, or when the frame rate the
@@ -199,7 +285,7 @@ function certificationWindow(
 
 /** The highest frame rate the plan allows at `resolution`: a smaller frame lets the offer decode more of them. */
 export function planFrameRate(plan: VideoPlan, resolution: Resolution): number {
-    const offerCeiling = offerFrameRateCeiling(plan.limits, resolution);
+    const offerCeiling = offerFrameRateCeiling(plan.limits, plan.envelope.codec, resolution);
     return offerCeiling === undefined ? plan.frameRateCeiling : Math.min(plan.frameRateCeiling, offerCeiling);
 }
 
@@ -235,9 +321,18 @@ export function planBitRateFloor(plan: VideoPlan, resolution: Resolution): numbe
     return bitRateFloor(plan.bitRatePoints, resolution, plan.envelope.maxBitRate) ?? plan.envelope.minBitRate;
 }
 
-/** `limit` is the ceiling in force after every narrowing (sensor, offer or caller). */
+/** The largest frame size and frame rate a video window may ask for. */
+export interface VideoCeiling {
+    readonly maxResolution: Resolution;
+    readonly maxFrameRate: number;
+}
+
+/**
+ * `beforeOffer` is the ceiling before the offer's decode limits; set only when those limits lower the plan's
+ * envelope below it. `limit` is the ceiling in force after every narrowing (sensor, offer or caller).
+ */
 export type VideoSelection =
-    | { readonly plan: VideoPlan }
+    | { readonly plan: VideoPlan; readonly beforeOffer?: VideoCeiling }
     | {
           readonly unsatisfiable: "bounds";
           readonly field: "min_resolution" | "min_frame_rate" | "min_bit_rate";
@@ -275,14 +370,12 @@ export function computeVideoEnvelope(args: VideoEnvelopeArgs): VideoSelection {
     if (hints?.maxResolution !== undefined) {
         maxResolution = clampDown(maxResolution, hints.maxResolution);
     }
-    if (limits.maxPixels !== undefined) {
-        maxResolution = scaleToPixels(maxResolution, limits.maxPixels);
+    // At 1 fps minimum, the pixel-rate budget is also a frame-size ceiling.
+    const frameSizeLimits = [limits.maxPixels, limits.maxPixelsPerSecond].filter(limit => limit !== undefined);
+    if (frameSizeLimits.length > 0) {
+        maxResolution = scaleToCodedPixels(maxResolution, Math.min(...frameSizeLimits), codec, hints?.minResolution);
     }
-    if (limits.maxPixelsPerSecond !== undefined) {
-        // At 1 fps minimum, the pixel-rate budget is also a frame-size ceiling.
-        maxResolution = scaleToPixels(maxResolution, limits.maxPixelsPerSecond);
-    }
-    const offerCeiling = offerFrameRateCeiling(limits, maxResolution);
+    const offerCeiling = offerFrameRateCeiling(limits, codec, maxResolution);
     const underOffer = (rate: number) => (offerCeiling === undefined ? rate : Math.min(rate, offerCeiling));
     const maxFrameRate = underOffer(frameRateCeiling);
     const allowedFrameRateAtSize = underOffer(allowedFrameRate);
@@ -345,7 +438,17 @@ export function computeVideoEnvelope(args: VideoEnvelopeArgs): VideoSelection {
         keyFrameInterval: KEY_FRAME_INTERVAL_MS,
     };
     const frameRateFloor = hints?.minFrameRate ?? Math.min(1, maxFrameRate);
+    const beforeOffer: VideoCeiling = {
+        maxResolution:
+            hints?.maxResolution === undefined
+                ? capabilities.sensor
+                : clampDown(capabilities.sensor, hints.maxResolution),
+        maxFrameRate: frameRateCeiling,
+    };
+    const offerNarrowed =
+        !fitsUnder(beforeOffer.maxResolution, maxResolution) || beforeOffer.maxFrameRate > maxFrameRate;
     return {
+        ...(offerNarrowed ? { beforeOffer } : {}),
         plan: {
             envelope,
             frameRateFloor,
@@ -353,6 +456,7 @@ export function computeVideoEnvelope(args: VideoEnvelopeArgs): VideoSelection {
             allowedFrameRate: allowedFrameRateAtSize,
             limits,
             bitRatePoints: hints?.minBitRate === undefined ? codecPoints : [],
+            frameSizes: codecPoints.map(point => point.resolution),
             // A range the camera chooses from, so it keeps the full allowed rate rather than the default.
             certificationWindow: certificationWindow(
                 { ...envelope, maxFrameRate: allowedFrameRateAtSize },
@@ -448,8 +552,10 @@ export function satisfiesVideoCallerBounds(candidate: AllocatedVideoStream, boun
     const limits = bounds.limits;
     if (candidate.videoCodec !== limits.codec) return false;
     if (!overlaysMatch(candidate.overlays, bounds.overlays)) return false;
-    if (limits.maxPixels !== undefined && pixels(candidate.maxResolution) > limits.maxPixels) return false;
-    const offerCeiling = offerFrameRateCeiling(limits, candidate.maxResolution);
+    if (limits.maxPixels !== undefined && codedPixels(candidate.maxResolution, limits.codec) > limits.maxPixels) {
+        return false;
+    }
+    const offerCeiling = offerFrameRateCeiling(limits, limits.codec, candidate.maxResolution);
     if (offerCeiling !== undefined && candidate.maxFrameRate > offerCeiling) return false;
     if (limits.maxBitRate !== undefined && candidate.maxBitRate > limits.maxBitRate) return false;
     if (bounds.minResolution !== undefined && !fitsUnder(bounds.minResolution, candidate.minResolution)) return false;
@@ -462,15 +568,22 @@ export function satisfiesVideoCallerBounds(candidate: AllocatedVideoStream, boun
 }
 
 /**
- * The stream must reach `frameRate`, the rate an allocate would ask first, and may go down to
- * `frameRateFloor`, so a slow stream never stands in for a better one the request can get. Without a
- * `frameRate` an allocate could only succeed by freeing room or if the camera accepts a window the
- * budget said would not fit, so any rate within the plan does.
+ * The stream must reach the frame rate of `first`, the window an allocate would ask first, and may go down
+ * to `frameRateFloor`, so a slow stream never stands in for a better one the request can get. With
+ * `sizeStated` it must also reach the frame size of `first`: a caller stating `max_resolution` wants that
+ * size, not a smaller running stream. Without `first` an allocate could only succeed by freeing room or if
+ * the camera accepts a window the budget said would not fit, so any rate and size within the plan do.
  */
-function fitsPlan(candidate: AllocatedVideoStream, plan: VideoPlan, frameRate: number | undefined): boolean {
+function fitsPlan(
+    candidate: AllocatedVideoStream,
+    plan: VideoPlan,
+    first: VideoEnvelope | undefined,
+    sizeStated: boolean,
+): boolean {
     const envelope = plan.envelope;
     return (
-        (frameRate === undefined || candidate.maxFrameRate >= frameRate) &&
+        (first === undefined || candidate.maxFrameRate >= first.maxFrameRate) &&
+        (first === undefined || !sizeStated || fitsUnder(first.maxResolution, candidate.maxResolution)) &&
         overlaysMatch(candidate.overlays, envelope.overlays) &&
         resolutionContains(
             { min: envelope.minResolution, max: envelope.maxResolution },
@@ -496,21 +609,24 @@ function fitsPlanBitRate(candidate: AllocatedVideoStream, plan: VideoPlan): bool
 }
 
 /**
- * The candidate's range must lie inside the plan's, not merely overlap it. `firstFrameRate` is the
- * frame rate of the first window within the encoder budget an allocate would ask if `candidate` did not
- * exist (undefined when none fits): reusing it is free, so its own reservation must not count against
- * the alternative.
+ * The candidate's range must lie inside the plan's, not merely overlap it. `firstWindow` is the window the
+ * candidate is measured against (undefined when none applies). For reuse before an allocate it is the first
+ * window within the encoder budget an allocate would ask if `candidate` did not exist: reusing it is free, so
+ * its own reservation must not count against the alternative. When `bounds.maxResolution` is stated, the
+ * candidate must also reach that window's frame size.
  */
 export function findReusableVideoStream(
     streams: AllocatedVideoStream[],
     plan: VideoPlan,
     bounds: VideoCallerBounds,
-    firstFrameRate: (candidate: AllocatedVideoStream) => number | undefined,
+    firstWindow: (candidate: AllocatedVideoStream) => VideoEnvelope | undefined,
     preferredUsage?: number,
 ): AllocatedVideoStream | undefined {
+    const sizeStated = bounds.maxResolution !== undefined;
     const candidates = streams.filter(
         candidate =>
-            satisfiesVideoCallerBounds(candidate, bounds) && fitsPlan(candidate, plan, firstFrameRate(candidate)),
+            satisfiesVideoCallerBounds(candidate, bounds) &&
+            fitsPlan(candidate, plan, firstWindow(candidate), sizeStated),
     );
 
     // Then a running stream, since starting an encoder is the expensive part.
@@ -627,6 +743,34 @@ export function computeAudioEnvelope(args: AudioEnvelopeArgs): AudioSelection {
     };
 }
 
+/** What `VideoStreamDeallocate` (§11.2.8.7.2) accepts: unreferenced and not `Internal`. */
+export function isDeallocatableVideoStream(stream: AllocatedVideoStream): boolean {
+    return stream.referenceCount === 0 && stream.streamUsage !== StreamUsage.Internal;
+}
+
+/**
+ * True when streams the request cannot free hold every encoder the camera states (§11.2.7.1), so no new
+ * stream can be allocated. The count follows the reference server (`IsResourceAvailableForStreamAllocation`):
+ * every allocated video stream, and every snapshot stream with both `EncodedPixels` (§11.2.6.13.8) and
+ * `HardwareEncoder` (§11.2.6.13.9). The spec ties encoder use to `HardwareEncoder` alone; the narrower count
+ * errs towards searching. False when the camera states no encoder count.
+ */
+export function encodersPinned(args: {
+    maxConcurrentEncoders: number | undefined;
+    videoStreams: AllocatedVideoStream[];
+    snapshotStreams: AllocatedSnapshotStream[];
+    canFreeVideo: (stream: AllocatedVideoStream) => boolean;
+    canFreeSnapshot: (stream: AllocatedSnapshotStream) => boolean;
+}): boolean {
+    const { maxConcurrentEncoders, videoStreams, snapshotStreams, canFreeVideo, canFreeSnapshot } = args;
+    if (maxConcurrentEncoders === undefined) return false;
+    const pinned =
+        videoStreams.filter(stream => !canFreeVideo(stream)).length +
+        snapshotStreams.filter(stream => stream.encodedPixels && stream.hardwareEncoder && !canFreeSnapshot(stream))
+            .length;
+    return pinned >= maxConcurrentEncoders;
+}
+
 /**
  * Candidates are what `VideoStreamDeallocate` (§11.2.8.7.2) accepts: unreferenced and not `Internal`,
  * whoever allocated them. Order: this server's own streams first, then lowest in `StreamUsagePriorities`
@@ -638,8 +782,6 @@ export function chooseEvictionVictim(
     ours: (stream: AllocatedVideoStream) => boolean,
 ): AllocatedVideoStream | undefined {
     const rankOf = (stream: AllocatedVideoStream): number => priorities.indexOf(stream.streamUsage);
-    const candidates = streams.filter(
-        stream => stream.referenceCount === 0 && stream.streamUsage !== StreamUsage.Internal,
-    );
+    const candidates = streams.filter(isDeallocatableVideoStream);
     return candidates.sort((a, b) => Number(ours(b)) - Number(ours(a)) || rankOf(b) - rankOf(a))[0];
 }

@@ -41,7 +41,7 @@
     },
     "dependencies": {
         "@matter-server/ws-controller": "*",
-        "@matter/main": "0.18.0",
+        "@matter/main": "0.18.2",
         "mqtt": "^5.15.2"
     },
     "devDependencies": {

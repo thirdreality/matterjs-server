@@ -12,10 +12,14 @@ import type { MdOutlinedTextField } from "@material/web/textfield/outlined-text-
 import type { MatterClient } from "@matter-server/ws-client";
 import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
+import { handleAsync } from "../../../util/async-handler.js";
+import { errorText } from "../../../util/error-text.js";
+import { labelLengthError } from "../../../util/label-length.js";
+import { onEnter } from "../../../util/on-enter.js";
 import { preventDefault } from "../../../util/prevent_default.js";
 import { showAlertDialog } from "../../dialog-box/show-dialog-box.js";
 
-const MAX_FABRIC_LABEL_LENGTH = 32;
+const FABRIC_LABEL_MAX_BYTES = 32;
 
 @customElement("fabric-label-dialog")
 export class FabricLabelDialog extends LitElement {
@@ -47,15 +51,17 @@ export class FabricLabelDialog extends LitElement {
                         label="Fabric Label"
                         .value=${this._fabricLabel}
                         @input=${this._handleInput}
-                        maxlength=${MAX_FABRIC_LABEL_LENGTH}
+                        @keydown=${onEnter(handleAsync(() => this._save()))}
                         ?disabled=${this._saving}
-                        supporting-text="Max ${MAX_FABRIC_LABEL_LENGTH} characters. Applies to the whole fabric."
+                        supporting-text="Max ${FABRIC_LABEL_MAX_BYTES} bytes. Applies to the whole fabric."
                         style="width: 100%; margin-top: 8px;"
                     ></md-outlined-text-field>
                 </div>
                 <div slot="actions">
                     <md-text-button @click=${this._close} ?disabled=${this._saving}>Cancel</md-text-button>
-                    <md-text-button @click=${this._save} ?disabled=${this._saving}>Save</md-text-button>
+                    <md-text-button @click=${handleAsync(() => this._save())} ?disabled=${this._saving}
+                        >Save</md-text-button
+                    >
                 </div>
             </md-dialog>
         `;
@@ -74,14 +80,24 @@ export class FabricLabelDialog extends LitElement {
     }
 
     private async _save() {
+        if (this._saving) {
+            return;
+        }
+        const label = this._fabricLabel.trim();
+        const lengthError = labelLengthError(label, FABRIC_LABEL_MAX_BYTES);
+        if (lengthError !== undefined) {
+            showAlertDialog({ title: "Failed to set fabric label", text: lengthError });
+            return;
+        }
         this._saving = true;
         try {
-            await this.client.setDefaultFabricLabel(this._fabricLabel);
+            await this.client.setDefaultFabricLabel(label);
             // The server may silently ignore the change (CLI pin, or another connection owns the label),
             // so read it back and confirm it took before reporting success.
-            const expected = (this._fabricLabel.trim() || "HomeAssistant").substring(0, MAX_FABRIC_LABEL_LENGTH);
+            const expected = label || "HomeAssistant";
             const current = await this.client.getFabricLabel();
             if (current !== expected) {
+                this._saving = false;
                 showAlertDialog({
                     title: "Failed to set fabric label",
                     text: "Could not set the fabric label — see the server log for details.",
@@ -89,16 +105,17 @@ export class FabricLabelDialog extends LitElement {
                 return;
             }
             this.onSaved?.();
-            this._close();
         } catch (error) {
-            const errorMessage = error instanceof Error ? error.message : String(error);
+            this._saving = false;
+            const errorMessage = errorText(error);
             showAlertDialog({
                 title: "Failed to set fabric label",
                 text: errorMessage,
             });
-        } finally {
-            this._saving = false;
+            return;
         }
+        // `_saving` stays set: the dialog is closing and must not accept a second save.
+        this._close();
     }
 }
 

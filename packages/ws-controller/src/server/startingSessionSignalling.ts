@@ -45,7 +45,7 @@ interface HeldStart {
     queuedCandidates: number;
 }
 
-/** One `camera_start_stream` of a connection, from dispatch until its response is sent. */
+/** One `camera_start_stream`, or session-opening `send_webrtc_provider_command`, of a connection, from dispatch until its response is sent. */
 export interface StartingSession {
     /** @see StartStreamArgs.sessionEstablishing */
     established(webRtcSessionId: number): void;
@@ -55,7 +55,7 @@ export interface StartingSession {
      * queued when it starts, split only to stay within one Matter message. Candidates queued meanwhile go in
      * the next `provide`. Before each `provide`, `trackedSessionId` must still name this start's session for
      * its key; once it does not (the session ended, or its id went to another session), the rest of the
-     * queue is refused.
+     * queue is refused. A start without a key never queues candidates.
      */
     release(
         provide: (fields: Record<string, unknown>) => Promise<void>,
@@ -78,9 +78,9 @@ export function unknownClientSessionKey(
 
 /**
  * Holds one connection's events (`webrtc_callback`, `camera_session_ended`) for sessions whose
- * `camera_start_stream` is not answered yet, so the client has the response naming the session before
- * any of its events. The camera can signal as soon as the local requestor stores the session, which is
- * before the command returns.
+ * `camera_start_stream` or session-opening `send_webrtc_provider_command` is not answered yet, so the client has the response naming the session before
+ * any of its events. The camera's signalling is delivered as soon as the local requestor stores the
+ * session, which is before the command returns.
  *
  * Also queues `camera_provide_ice_candidates` that name a starting session by its `client_session_key`,
  * until the response is sent and the id is known.
@@ -234,20 +234,26 @@ interface CandidatePart {
 
 /** The candidates of `commands` in order, cut into sends that each fit `ICE_CANDIDATES_BYTE_BUDGET`. */
 function sendsFor(commands: ReadonlyArray<QueuedCandidates>): Array<Array<CandidatePart>> {
-    const sends = new Array<Array<CandidatePart>>();
-    let current = new Array<CandidatePart>();
+    return iceCandidateSends(
+        commands.flatMap(command => command.candidates.map(candidate => ({ command, candidate }))),
+        part => part.candidate,
+    );
+}
+
+/** `items` in order, cut into sends whose candidates each fit `ICE_CANDIDATES_BYTE_BUDGET`. */
+export function iceCandidateSends<T>(items: ReadonlyArray<T>, candidateOf: (item: T) => unknown): Array<Array<T>> {
+    const sends = new Array<Array<T>>();
+    let current = new Array<T>();
     let currentBytes = 0;
-    for (const command of commands) {
-        for (const candidate of command.candidates) {
-            const bytes = candidateBytes(candidate);
-            if (current.length > 0 && currentBytes + bytes > ICE_CANDIDATES_BYTE_BUDGET) {
-                sends.push(current);
-                current = new Array<CandidatePart>();
-                currentBytes = 0;
-            }
-            current.push({ command, candidate });
-            currentBytes += bytes;
+    for (const item of items) {
+        const bytes = candidateBytes(candidateOf(item));
+        if (current.length > 0 && currentBytes + bytes > ICE_CANDIDATES_BYTE_BUDGET) {
+            sends.push(current);
+            current = new Array<T>();
+            currentBytes = 0;
         }
+        current.push(item);
+        currentBytes += bytes;
     }
     if (current.length > 0) sends.push(current);
     return sends;

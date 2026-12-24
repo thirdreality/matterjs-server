@@ -17,12 +17,43 @@ import {
     ObserverGroup,
     ServerNode,
 } from "@matter/main";
-import { AttributeId, ClusterId, EndpointNumber, EventId, EventNumber } from "@matter/main/types";
+import { AttributeId, ClusterId, EndpointNumber, EventId, EventNumber, Global } from "@matter/main/types";
 import { ChangeNotificationService } from "@matter/node";
 import { nodeIdOf } from "../util/nodeIdOf.js";
-import { EventTimestampResolver, ResolvedEventTimestamp } from "./EventTimestampResolver.js";
+import { deviceTimestampOfChange } from "./eventTimestamps.js";
 
 const logger = Logger.get("PeerChangeBus");
+
+/** `cluster.attributes` leaves the global attributes out; matter.js keeps them in {@link Global.attributes}. */
+const GLOBAL_ATTRIBUTES: Record<string, { id: AttributeId } | undefined> = { ...Global.attributes };
+
+/**
+ * The attribute id of a changed state property: a schema property name, a global attribute's name, or
+ * the decimal id matter.js reports for an attribute that is not a member of the schema. Undefined for
+ * anything else.
+ */
+export function attributeIdOf(
+    attributes: Record<string, { id: AttributeId } | undefined>,
+    property: string,
+): AttributeId | undefined {
+    if (/^(0|[1-9]\d*)$/.test(property)) {
+        return AttributeId(Number(property));
+    }
+    return attributes[property]?.id ?? GLOBAL_ATTRIBUTES[property]?.id;
+}
+
+/**
+ * The peer owning `endpoint`; a peer is its own root endpoint. Found by class, not by device type: a peer's
+ * endpoint types carry the device types the peer reports, and a peer that breaks the specification can report
+ * Root Node on another endpoint, or an application device type on endpoint 0.
+ */
+function peerOf(endpoint: Endpoint): ClientNode | undefined {
+    for (let current: Endpoint | undefined = endpoint; current !== undefined; current = current.owner) {
+        if (current instanceof ClientNode) {
+            return current;
+        }
+    }
+}
 
 export type AttributeChange = {
     path: { endpointId: EndpointNumber; clusterId: ClusterId; attributeId: AttributeId };
@@ -50,10 +81,6 @@ export class PeerChangeBus {
     #observers = new ObserverGroup();
     /** Per-peer observers, closed when the peer goes away so its node does not stay reachable. */
     #peerObservers = new Map<ClientNode, ObserverGroup>();
-    /** Endpoint to owning peer, so the owner chain is walked once per endpoint rather than per change. */
-    #peerOfEndpoint = new WeakMap<Endpoint, ClientNode>();
-    /** Endpoints already resolved to the controller itself, so its own changes don't re-walk either. */
-    #notAPeer = new WeakSet<Endpoint>();
     /**
      * Peers whose changes are forwarded: from their first established subscription, or from the start with
      * `reportWithoutSubscription`. Latched, never cleared: the seeding read
@@ -67,7 +94,6 @@ export class PeerChangeBus {
      * endpoint, which must not reach consumers as individual endpoint removals.
      */
     #tearingDown = new WeakSet<ClientNode>();
-    #eventTimestamps = new WeakMap<ClientNode, EventTimestampResolver>();
 
     readonly events = {
         attributeChanged: new Observable<[nodeId: NodeId, change: AttributeChange]>(),
@@ -83,14 +109,7 @@ export class PeerChangeBus {
      */
     constructor(controller: ServerNode, options: { reportWithoutSubscription?: boolean } = {}) {
         this.#reportWithoutSubscription = options.reportWithoutSubscription ?? false;
-        this.#observers.on(controller.env.get(ChangeNotificationService).change, change => {
-            // Shared Observable: an uncaught throw here aborts the emit, starving every later observer.
-            try {
-                this.#dispatch(controller, change);
-            } catch (error) {
-                logger.warn("Failed to dispatch a peer change:", error);
-            }
-        });
+        this.#observers.on(controller.env.get(ChangeNotificationService).change, change => this.#dispatch(change));
 
         for (const peer of controller.peers) {
             this.#watchSafely(peer);
@@ -154,8 +173,8 @@ export class PeerChangeBus {
         this.#observers.close();
     }
 
-    #dispatch(controller: ServerNode, change: ChangeNotificationService.Change) {
-        const peer = this.#peerOf(controller, change.endpoint);
+    #dispatch(change: ChangeNotificationService.Change) {
+        const peer = peerOf(change.endpoint);
         if (peer === undefined) {
             return;
         }
@@ -173,18 +192,11 @@ export class PeerChangeBus {
                     this.#emitAttributeChanges(nodeId, change);
                 }
                 break;
-            case "event": {
-                // Resolve even when not forwarding: a later delta may build on this event's timestamp.
-                const timestamps = this.#eventTimestampsOf(peer).resolve(
-                    change.number,
-                    change.timestamp,
-                    change.timestampKind,
-                );
+            case "event":
                 if (this.#reporting.has(peer)) {
-                    this.#emitEvent(nodeId, change, timestamps);
+                    this.#emitEvent(nodeId, change);
                 }
                 break;
-            }
             case "delete":
                 // The peer's own root endpoint being destroyed is node removal, reported elsewhere.
                 if (change.endpoint !== peer && !this.#tearingDown.has(peer)) {
@@ -192,36 +204,6 @@ export class PeerChangeBus {
                 }
                 break;
         }
-    }
-
-    /**
-     * Resolve the peer owning `endpoint` by walking the owner chain; a peer node is its own root
-     * endpoint. Returns undefined for the controller's own endpoints.
-     */
-    #peerOf(controller: ServerNode, endpoint: Endpoint): ClientNode | undefined {
-        const cached = this.#peerOfEndpoint.get(endpoint);
-        if (cached !== undefined) {
-            return cached;
-        }
-        if (this.#notAPeer.has(endpoint)) {
-            return undefined;
-        }
-
-        let root: Endpoint = endpoint;
-        while (root.owner !== undefined && root.owner !== controller) {
-            root = root.owner;
-        }
-        if (!(root instanceof ClientNode)) {
-            // An endpoint not yet linked into a tree may still become a peer's, so only remember the
-            // answer once the walk reached a real root.
-            if (root === controller || root.owner === controller) {
-                this.#notAPeer.add(endpoint);
-            }
-            return undefined;
-        }
-
-        this.#peerOfEndpoint.set(endpoint, root);
-        return root;
     }
 
     #emitAttributeChanges(nodeId: NodeId, change: ChangeNotificationService.PropertyUpdate) {
@@ -236,7 +218,7 @@ export class PeerChangeBus {
         const state = endpoint.stateOf(behavior) as Record<string, unknown>;
 
         for (const property of properties ?? Object.keys(attributes)) {
-            const attributeId = this.#attributeIdOf(attributes, property);
+            const attributeId = attributeIdOf(attributes, property);
             if (attributeId === undefined) {
                 continue;
             }
@@ -247,25 +229,7 @@ export class PeerChangeBus {
         }
     }
 
-    /** Property names carry the id in the cluster schema; unknown attributes surface as numeric keys. */
-    #attributeIdOf(attributes: Record<string, { id: AttributeId } | undefined>, property: string) {
-        const numeric = parseInt(property, 10);
-        if (!isNaN(numeric)) {
-            return AttributeId(numeric);
-        }
-        return attributes[property]?.id;
-    }
-
-    #eventTimestampsOf(peer: ClientNode) {
-        let resolver = this.#eventTimestamps.get(peer);
-        if (resolver === undefined) {
-            resolver = new EventTimestampResolver();
-            this.#eventTimestamps.set(peer, resolver);
-        }
-        return resolver;
-    }
-
-    #emitEvent(nodeId: NodeId, change: ChangeNotificationService.EventOccurrence, timestamps: ResolvedEventTimestamp) {
+    #emitEvent(nodeId: NodeId, change: ChangeNotificationService.EventOccurrence) {
         const { endpoint, behavior, event, number, priority, payload } = change;
         if (!ClusterBehavior.is(behavior)) {
             return;
@@ -281,8 +245,8 @@ export class PeerChangeBus {
                 {
                     eventNumber: number,
                     priority,
-                    // An unresolved delta is left out: the WebSocket layer then times the event at reception.
-                    ...timestamps,
+                    // Without a device time the WebSocket layer times the event at reception.
+                    ...deviceTimestampOfChange(change),
                     data: payload,
                 },
             ],
