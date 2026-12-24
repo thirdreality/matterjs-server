@@ -1,6 +1,6 @@
 # MQTT bridge 开发记录：问题、踩坑与 TODO
 
-记录 `tr/feature/mqtt-bridge` 在合并上游 1.5.5、对齐 zigbee2mqtt 过程中遇到的问题，以及留给后来者的教训。
+记录 `tr/main` 在合并上游 1.5.5、对齐 zigbee2mqtt 过程中遇到的问题，以及留给后来者的教训。
 其中「踩坑记录」一节与实现语言无关，C++ 版 matter2mqtt 同样适用。
 
 最后更新：2026-11-06。按时间记录的真机测试见 [history/](history/)。
