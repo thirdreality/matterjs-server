@@ -50,6 +50,7 @@ export {
     type SuccessResultMessage,
     type MatterSoftwareVersion,
     type WebSocketConfig,
+    type WebRtcCallbackData,
     TEST_NODE_START,
     UpdateSource,
 } from "@matter-server/ws-client";

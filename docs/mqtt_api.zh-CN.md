@@ -10,6 +10,8 @@
 [WebSocket API](websockets_api.md) 文档描述完全一致。启用后两套 API 并行工作在同一个 controller 之上 —— MQTT
 只是 controller 事件中枢的另一个消费者，不是 WebSocket API 的替代品。
 
+自有 HTML 播放器的能力查询、抓拍和直播控制接口见[摄像头 MQTT 接口草案（待实现）](mqtt_camera_api.zh-CN.md)。
+
 ## 启用桥
 
 ```bash

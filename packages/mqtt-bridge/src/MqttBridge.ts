@@ -28,6 +28,7 @@ import {
     bridgedDevicesOf,
     scopedAttributes,
 } from "./BridgedDevices.js";
+import { CameraBridge } from "./CameraBridge.js";
 import { controllableEndpointsOf, isDeviceWrite, parseEndpointSet, type DeviceAction } from "./Controls.js";
 import { DeviceOptionsStore, mergeOptions, optionExposesOf, type DeviceOptions } from "./DeviceOptions.js";
 import {
@@ -102,7 +103,11 @@ export interface MqttBridgeOptions {
     threadDatasetBootstrap?: boolean;
     /** Extra OTBR REST base URLs for the dataset bootstrap, tried before the local and discovered ones. */
     otbrUrls?: readonly string[];
+    /** Largest camera response (JSON bytes) published; larger ones answer with a small error instead. Default 4 MiB. */
+    cameraMaxResponseBytes?: number;
 }
+
+const DEFAULT_CAMERA_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 interface DeviceEntry {
     /** The `<device>` topic segment: the node id, or `<node>_<endpoint>` for a device behind a Matter bridge. */
@@ -159,6 +164,8 @@ export class MqttBridge {
     #otaCheckTimer?: ReturnType<typeof setTimeout>;
     readonly #threadDatasetBootstrap: boolean;
     readonly #otbrUrls?: readonly string[];
+    readonly #cameraBridge?: CameraBridge;
+    readonly #cameraMaxResponseBytes: number;
 
     constructor(
         commandHandler: ControllerCommandHandler,
@@ -202,6 +209,15 @@ export class MqttBridge {
                 clientId: options.clientId ?? "matter2mqtt",
                 will: { topic: this.#topics.bridgeState, payload: bridgeStatePayload("offline") },
             });
+        this.#cameraMaxResponseBytes = options.cameraMaxResponseBytes ?? DEFAULT_CAMERA_MAX_RESPONSE_BYTES;
+        if (commandContext?.controller !== undefined) {
+            this.#cameraBridge = new CameraBridge({
+                commandHandler,
+                controller: commandContext.controller,
+                publishEvent: (client, payload) =>
+                    this.#connection.publish(this.#topics.cameraEvent(client), payload, false),
+            });
+        }
     }
 
     async start(): Promise<void> {
@@ -209,6 +225,7 @@ export class MqttBridge {
             return;
         }
         this.#started = true;
+        this.#cameraBridge?.start();
 
         this.#connection.connect(
             (topic, payload) => this.#handleMessage(topic, payload),
@@ -217,6 +234,7 @@ export class MqttBridge {
             // publish below has run, which needs the started command handler.
             () => {
                 if (this.#ready) {
+                    void this.#cameraBridge?.releaseAll();
                     this.#publishAll();
                 }
             },
@@ -343,6 +361,7 @@ export class MqttBridge {
             clearTimeout(timer);
         }
         this.#debounced.clear();
+        await this.#cameraBridge?.close();
         this.#observers.close();
         await this.#connection.close({ topic: this.#topics.bridgeState, payload: bridgeStatePayload("offline") });
     }
@@ -409,6 +428,11 @@ export class MqttBridge {
     #handleMessage(topic: string, payload: string): void {
         if (topic.startsWith(`${DISCOVERY_PREFIX}/`)) {
             this.#reconcileRetained(topic, payload);
+            return;
+        }
+        const offlineClient = this.#topics.parseCameraOffline(topic);
+        if (offlineClient !== undefined) {
+            void this.#cameraBridge?.handleOffline(offlineClient);
             return;
         }
         const bridgeCommand = this.#topics.parseBridgeRequest(topic);
@@ -520,6 +544,10 @@ export class MqttBridge {
 
     /** Run a bridge/request command and answer on bridge/response (not retained). */
     async #handleBridgeRequest(command: string, payload: string): Promise<void> {
+        if (command.startsWith("camera/")) {
+            await this.#handleCameraRequest(command, payload);
+            return;
+        }
         if (this.#commandContext === undefined) {
             this.#connection.publish(
                 this.#topics.bridgeResponse(command),
@@ -568,6 +596,41 @@ export class MqttBridge {
         if (response.status === "ok") {
             logger.info(`Bridge command "${command}" succeeded`);
         }
+    }
+
+    async #handleCameraRequest(command: string, payload: string): Promise<void> {
+        logger.info(`Camera command "${command}" requested`);
+        if (this.#cameraBridge === undefined) {
+            let transaction: unknown;
+            try {
+                const parsed: unknown = JSON.parse(payload);
+                if (typeof parsed === "object" && parsed !== null) {
+                    transaction = (parsed as Record<string, unknown>).transaction;
+                }
+            } catch {
+                // The error response carries no transaction for an unparseable payload.
+            }
+            const error: Record<string, unknown> = { status: "error", error: "camera commands are not available" };
+            if (transaction !== undefined) error.transaction = transaction;
+            this.#connection.publish(this.#topics.bridgeResponse(command), JSON.stringify(error));
+            return;
+        }
+        const result = await this.#cameraBridge.handleRequest(command, payload);
+        let response = result.response;
+        let serialized = toBigIntAwareJson(response);
+        const size = Buffer.byteLength(serialized);
+        if (size > this.#cameraMaxResponseBytes) {
+            const error: Record<string, unknown> = {
+                status: "error",
+                error: `camera response too large (${size} bytes, limit ${this.#cameraMaxResponseBytes})`,
+            };
+            if (response.transaction !== undefined) error.transaction = response.transaction;
+            response = error as unknown as typeof response;
+            serialized = toBigIntAwareJson(response);
+        }
+        this.#connection.publish(this.#topics.bridgeResponse(command), serialized);
+        result.afterResponse?.();
+        logger.info(`Camera command "${command}" ${response.status === "ok" ? "succeeded" : "failed"}`);
     }
 
     /**

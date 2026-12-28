@@ -92,7 +92,24 @@ export class Topics {
             `${p}/+/get`,
             `${p}/+/+/get`,
             `${p}/bridge/request/#`,
+            `${p}/bridge/camera/+/offline`,
         ];
+    }
+
+    /** `<prefix>/bridge/camera/<client>/offline`: the page's MQTT connection ended. */
+    parseCameraOffline(topic: string): string | undefined {
+        const prefix = `${this.#prefix}/bridge/camera/`;
+        const suffix = "/offline";
+        if (!topic.startsWith(prefix) || !topic.endsWith(suffix)) {
+            return undefined;
+        }
+        const client = topic.slice(prefix.length, -suffix.length);
+        return client.length > 0 && !client.includes("/") && !/[+#]/.test(client) ? client : undefined;
+    }
+
+    /** Non-retained events for one MQTT camera client. */
+    cameraEvent(client: string): string {
+        return `${this.#prefix}/bridge/event/camera/${client}`;
     }
 
     /**

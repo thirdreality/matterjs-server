@@ -58,7 +58,15 @@ describe("Topics", () => {
                 "matter2mqtt/+/get",
                 "matter2mqtt/+/+/get",
                 "matter2mqtt/bridge/request/#",
+                "matter2mqtt/bridge/camera/+/offline",
             ]);
+        });
+
+        it("parses camera offline topics", () => {
+            expect(topics.parseCameraOffline("matter2mqtt/bridge/camera/tab-a/offline")).to.equal("tab-a");
+            expect(topics.parseCameraOffline("matter2mqtt/bridge/camera/offline")).to.equal(undefined);
+            expect(topics.parseCameraOffline("matter2mqtt/bridge/camera/a/b/offline")).to.equal(undefined);
+            expect(topics.parseCameraOffline("matter2mqtt/bridge/request/camera/tab-a/offline")).to.equal(undefined);
         });
     });
 

@@ -13,6 +13,8 @@ server behaves exactly as documented in the [WebSocket API](websockets_api.md). 
 run side by side against the same controller — MQTT is a second consumer of the controller event hub, not
 a replacement for the WebSocket API.
 
+A [proposed camera MQTT API (Chinese)](mqtt_camera_api.zh-CN.md) describes capability queries, snapshots, and live-view controls for HTML clients. Implementation is pending.
+
 ## Enabling the Bridge
 
 ```bash
