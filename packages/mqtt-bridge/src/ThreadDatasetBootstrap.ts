@@ -67,21 +67,23 @@ export async function bootstrapThreadDatasetFromOtbr(opts: ThreadDatasetBootstra
         }
 
         const urls = candidateUrls(opts);
-        logger.debug(`Thread dataset bootstrap attempt ${attempt}/${attempts}: ${urls.join(", ")}`);
+        logger.debug(`Thread dataset bootstrap attempt ${attempt}/${attempts} with ${urls.length} candidate(s)`);
 
         for (const baseUrl of urls) {
-            const dataset = await fetchActiveDataset(baseUrl, requestTimeoutMs);
+            const url = URL.parse(baseUrl);
+            const endpoint = url?.protocol === "http:" || url?.protocol === "https:" ? url.origin : "unknown endpoint";
+            const dataset = await fetchActiveDataset(baseUrl, endpoint, requestTimeoutMs);
             if (dataset === undefined) continue;
 
             // A WebSocket or MQTT credential command may have stored one while the request ran.
             if (hasStoredDataset(opts.config)) {
                 logger.info(
-                    `Discarding the OTBR Thread dataset from ${baseUrl}: a dataset was stored while it was being fetched`,
+                    `Discarding the OTBR Thread dataset from ${endpoint}: a dataset was stored while it was being fetched`,
                 );
                 return false;
             }
 
-            logger.info(`Thread dataset received from ${baseUrl}: ${describeDataset(dataset)}`);
+            logger.info(`Thread dataset received from ${endpoint}: ${describeDataset(dataset)}`);
             await opts.config.setThreadCredentials(ConfigStorage.DEFAULT_CREDENTIAL_ID, dataset);
             logger.info(
                 "Stored the Thread dataset as the default commissioning credentials and synced it to the Matter server (thread_credentials_set=true)",
@@ -89,8 +91,7 @@ export async function bootstrapThreadDatasetFromOtbr(opts: ThreadDatasetBootstra
 
             const credentials = opts.controller?.credentials;
             if (credentials !== undefined) {
-                registerThreadCredentialsFromHex(credentials, dataset, `otbr-rest:${baseUrl}`);
-                logger.info("Registered the Thread dataset with the controller's Thread credentials (MeshCoP)");
+                registerThreadCredentialsFromHex(credentials, dataset, `otbr-rest:${endpoint}`);
             } else {
                 logger.debug(
                     "No controller Thread credential registry available; the dataset is stored for commissioning only",
@@ -148,7 +149,7 @@ function candidateUrls(opts: ThreadDatasetBootstrapOptions): string[] {
 }
 
 /** GET the active operational dataset as TLV hex; undefined when absent, malformed or unreachable. */
-async function fetchActiveDataset(baseUrl: string, timeoutMs: number): Promise<string | undefined> {
+async function fetchActiveDataset(baseUrl: string, endpoint: string, timeoutMs: number): Promise<string | undefined> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -162,8 +163,8 @@ async function fetchActiveDataset(baseUrl: string, timeoutMs: number): Promise<s
         const hex = (await response.text()).trim();
         if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) return undefined;
         return hex;
-    } catch (error) {
-        logger.debug(`OTBR REST dataset fetch from ${baseUrl} failed: ${error}`);
+    } catch {
+        logger.debug(`OTBR REST dataset fetch from ${endpoint} ${controller.signal.aborted ? "timed out" : "failed"}`);
         return undefined;
     } finally {
         clearTimeout(timer);
