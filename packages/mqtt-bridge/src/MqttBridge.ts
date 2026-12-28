@@ -48,6 +48,7 @@ import { onOffEndpointsOf } from "./OnOffState.js";
 import { OtaTracker, supportsOta } from "./OtaState.js";
 import { messageOf, splitByEndpointSuffix } from "./SetCommands.js";
 import { staleRetainedReason } from "./StaleTopics.js";
+import { bootstrapThreadDatasetFromOtbr } from "./ThreadDatasetBootstrap.js";
 import { DISCOVERY_PREFIX, Topics } from "./Topics.js";
 
 const logger = Logger.get("MqttBridge");
@@ -94,6 +95,13 @@ export interface MqttBridgeOptions {
     groupsFile?: string;
     /** Broker connection to use instead of one to `url`, for tests. */
     connection?: BridgeConnection;
+    /**
+     * With no commissioning Thread dataset stored, read the active dataset from the OTBR REST API at
+     * startup and store it as the default entry (default true).
+     */
+    threadDatasetBootstrap?: boolean;
+    /** Extra OTBR REST base URLs for the dataset bootstrap, tried before the local and discovered ones. */
+    otbrUrls?: readonly string[];
 }
 
 interface DeviceEntry {
@@ -149,6 +157,8 @@ export class MqttBridge {
     /** True once the initial publish has run; gates re-publishing from reconnect events. */
     #ready = false;
     #otaCheckTimer?: ReturnType<typeof setTimeout>;
+    readonly #threadDatasetBootstrap: boolean;
+    readonly #otbrUrls?: readonly string[];
 
     constructor(
         commandHandler: ControllerCommandHandler,
@@ -178,6 +188,8 @@ export class MqttBridge {
         this.#lastSeenEnabled = options.lastSeen === true;
         this.#discoveryEnabled = options.homeAssistantDiscovery !== false;
         this.#logLevel = options.logLevel ?? "info";
+        this.#threadDatasetBootstrap = options.threadDatasetBootstrap !== false;
+        this.#otbrUrls = options.otbrUrls;
         this.#deviceOptions = new DeviceOptionsStore(
             options.deviceOptionsFile ?? storageFile(commandContext, "mqtt-bridge-device-options.json"),
         );
@@ -275,6 +287,7 @@ export class MqttBridge {
 
         this.#ready = true;
         this.#publishAll();
+        this.#bootstrapThreadDataset();
         this.#stopLogForwarding = forwardLogs(this.#logLevel, payload =>
             this.#connection.publish(this.#topics.bridgeLogging, payload),
         );
@@ -285,6 +298,30 @@ export class MqttBridge {
         this.#connection.publish(this.#topics.bridgeCommissionCode, " ", true);
 
         logger.notice(`MQTT bridge started with prefix "${this.#topics.prefix}"`);
+    }
+
+    /**
+     * With no commissioning Thread dataset stored, read the OTBR's active dataset and store it as the
+     * default entry, then republish the masked credential state. Background and best-effort: a failure
+     * leaves the stored credentials untouched.
+     */
+    #bootstrapThreadDataset(): void {
+        const context = this.#commandContext;
+        if (!this.#threadDatasetBootstrap || context === undefined) return;
+
+        void bootstrapThreadDatasetFromOtbr({
+            config: context.config,
+            controller: context.controller,
+            otbrUrls: this.#otbrUrls,
+            onStored: () => {
+                if (!this.#started) return;
+                try {
+                    this.#publishCredentialState();
+                } catch (error) {
+                    logger.warn("Failed to publish the bootstrapped Thread credential state:", error);
+                }
+            },
+        }).catch(error => logger.warn("Thread dataset bootstrap failed:", error));
     }
 
     async stop(): Promise<void> {

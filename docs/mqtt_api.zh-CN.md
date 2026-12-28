@@ -779,7 +779,9 @@ Payload: {"status":"error","error":"…","reason":"passcode-mismatch","transacti
 状态。
 
 **thread_dataset** 存储 hex 编码的 operational dataset，并注册到 controller 的凭据库，这同时为该 Thread 网络启用
-MeshCoP 诊断（见 [Thread Network Diagnostics](websockets_api.md#thread-network-diagnostics)）。
+MeshCoP 诊断（见 [Thread Network Diagnostics](websockets_api.md#thread-network-diagnostics)）。如果 `default` 条目为空，
+bridge 启动后会从 OTBR REST 的 `/node/dataset/active` 读取当前 dataset（本机 OTBR，以及已发现 Border Router 的地址）
+并写入 `default` 条目，同时重发 `bridge/thread_dataset` 掩码状态，因此无需手工设置；已存的 dataset 不会被覆盖。
 
 所有凭据类命令写的都是保留的 `default` 凭据条目 —— 也就是 WebSocket API 不传 `id` 时使用的那一条。带名字的凭据
 列表目前只有 WebSocket API 支持。

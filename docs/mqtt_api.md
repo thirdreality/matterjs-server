@@ -844,7 +844,11 @@ topics, including on error, so the UI falls back to the stored truth.
 
 **thread_dataset** stores the hex-encoded operational dataset and registers it with the controller's
 credential store, which also enables MeshCoP diagnostics for that Thread network (see
-[Thread Network Diagnostics](websockets_api.md#thread-network-diagnostics)).
+[Thread Network Diagnostics](websockets_api.md#thread-network-diagnostics)). If the `default` entry is
+empty, the bridge reads the active dataset from the OTBR REST API (`/node/dataset/active`) at startup —
+the local OTBR and the addresses of discovered Border Routers — and stores it as the `default` entry
+(re-publishing the masked `bridge/thread_dataset` state), so no manual setup is needed; a stored dataset
+is never overwritten.
 
 All credential commands write the reserved `default` credential entry — the same entry the WebSocket API
 uses when no `id` is given. Named credential lists are WebSocket-only for now.

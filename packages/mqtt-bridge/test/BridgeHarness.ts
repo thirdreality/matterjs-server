@@ -21,6 +21,10 @@ export interface HarnessOptions {
     endpointParents?: Record<string, number>;
     isBridge?: boolean;
     homeAssistantDiscovery?: boolean;
+    /** Off by default so tests never probe a real OTBR. */
+    threadDatasetBootstrap?: boolean;
+    /** OTBR REST endpoints for the dataset bootstrap (used with `threadDatasetBootstrap`). */
+    otbrUrls?: readonly string[];
 }
 
 /**
@@ -73,9 +77,16 @@ export function harness(initial: Record<string, unknown>, options: HarnessOption
             return Promise.resolve([]);
         },
     } as unknown as ControllerCommandHandler;
+    let threadDataset: string | undefined;
     const commandContext = options.withCommands
         ? {
-              config: { getWifiCredentials: () => undefined, getThreadCredentials: () => undefined },
+              config: {
+                  getWifiCredentials: () => undefined,
+                  getThreadCredentials: () => (threadDataset === undefined ? undefined : { dataset: threadDataset }),
+                  setThreadCredentials: async (_id: string, dataset: string) => {
+                      threadDataset = dataset;
+                  },
+              },
               controller: {},
           }
         : undefined;
@@ -86,6 +97,8 @@ export function harness(initial: Record<string, unknown>, options: HarnessOption
             connection,
             lastSeen: options.lastSeen,
             homeAssistantDiscovery: options.homeAssistantDiscovery,
+            threadDatasetBootstrap: options.threadDatasetBootstrap ?? false,
+            otbrUrls: options.otbrUrls,
         },
         commandContext as never,
     );
