@@ -317,6 +317,7 @@ export class MqttBridge {
                 if (!this.#started) return;
                 try {
                     this.#publishCredentialState();
+                    logger.debug("Republished the masked Thread credential state after the OTBR bootstrap");
                 } catch (error) {
                     logger.warn("Failed to publish the bootstrapped Thread credential state:", error);
                 }

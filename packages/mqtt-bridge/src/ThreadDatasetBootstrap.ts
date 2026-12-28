@@ -6,7 +6,8 @@
 
 import type { MatterController } from "@matter-server/ws-controller";
 import { ConfigStorage, registerThreadCredentialsFromHex } from "@matter-server/ws-controller";
-import { Logger } from "@matter/main";
+import { Bytes, Logger } from "@matter/main";
+import { OperationalDataset } from "@matter/main/protocol";
 
 const logger = Logger.get("ThreadDatasetBootstrap");
 
@@ -60,21 +61,42 @@ export async function bootstrapThreadDatasetFromOtbr(opts: ThreadDatasetBootstra
     const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
-        if (hasStoredDataset(opts.config)) return false;
+        if (hasStoredDataset(opts.config)) {
+            logger.debug("A Thread dataset is already stored; skipping the OTBR REST bootstrap");
+            return false;
+        }
 
-        for (const baseUrl of candidateUrls(opts)) {
+        const urls = candidateUrls(opts);
+        logger.debug(`Thread dataset bootstrap attempt ${attempt}/${attempts}: ${urls.join(", ")}`);
+
+        for (const baseUrl of urls) {
             const dataset = await fetchActiveDataset(baseUrl, requestTimeoutMs);
             if (dataset === undefined) continue;
 
             // A WebSocket or MQTT credential command may have stored one while the request ran.
-            if (hasStoredDataset(opts.config)) return false;
+            if (hasStoredDataset(opts.config)) {
+                logger.info(
+                    `Discarding the OTBR Thread dataset from ${baseUrl}: a dataset was stored while it was being fetched`,
+                );
+                return false;
+            }
 
+            logger.info(`Thread dataset received from ${baseUrl}: ${describeDataset(dataset)}`);
             await opts.config.setThreadCredentials(ConfigStorage.DEFAULT_CREDENTIAL_ID, dataset);
+            logger.info(
+                "Stored the Thread dataset as the default commissioning credentials and synced it to the Matter server (thread_credentials_set=true)",
+            );
+
             const credentials = opts.controller?.credentials;
             if (credentials !== undefined) {
                 registerThreadCredentialsFromHex(credentials, dataset, `otbr-rest:${baseUrl}`);
+                logger.info("Registered the Thread dataset with the controller's Thread credentials (MeshCoP)");
+            } else {
+                logger.debug(
+                    "No controller Thread credential registry available; the dataset is stored for commissioning only",
+                );
             }
-            logger.info(`Stored the OTBR Thread dataset from ${baseUrl} as the default commissioning credentials`);
+
             opts.onStored?.();
             return true;
         }
@@ -82,10 +104,26 @@ export async function bootstrapThreadDatasetFromOtbr(opts: ThreadDatasetBootstra
         if (attempt < attempts) await delay(retryMs);
     }
 
-    logger.debug(
+    logger.info(
         `No OTBR Thread dataset was available after ${attempts} attempt(s); leaving the commissioning credentials unchanged`,
     );
     return false;
+}
+
+/** Public, non-secret dataset fields for the log (never the network key or PSKc). */
+function describeDataset(dataset: string): string {
+    try {
+        const ds = OperationalDataset.decode(dataset);
+        const fields = new Array<string>();
+        if (ds.networkName !== undefined) fields.push(`network="${ds.networkName}"`);
+        if (ds.extPanId !== undefined) fields.push(`xp=${Bytes.toHex(ds.extPanId).toUpperCase()}`);
+        if (ds.channel !== undefined) fields.push(`ch=${ds.channel}`);
+        if (ds.panId !== undefined) fields.push(`panId=0x${ds.panId.toString(16).padStart(4, "0").toUpperCase()}`);
+        if (ds.activeTimestamp !== undefined) fields.push(`activeTs=${Bytes.toHex(ds.activeTimestamp).toUpperCase()}`);
+        return fields.length > 0 ? fields.join(", ") : "no public fields";
+    } catch {
+        return "unparseable dataset";
+    }
 }
 
 function hasStoredDataset(config: ConfigStorage): boolean {
