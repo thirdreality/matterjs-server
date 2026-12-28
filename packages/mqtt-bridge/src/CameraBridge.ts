@@ -110,7 +110,7 @@ export class CameraBridge {
 
     async handleRequest(command: string, payload: string): Promise<CameraBridgeResult> {
         const match = /^camera\/([^/+#]+)\/([^/+#]+)$/.exec(command);
-        if (match === undefined) {
+        if (match === null) {
             return { response: { status: "error", error: `unknown command "${command}"` } };
         }
         const [, client, action] = match;
