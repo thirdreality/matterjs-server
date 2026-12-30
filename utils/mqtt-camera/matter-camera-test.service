@@ -1,0 +1,20 @@
+[Unit]
+Description=Matter MQTT camera test page
+After=network.target mosquitto.service
+RequiresMountsFor=/var/lib/matter-camera-test
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/opt/matter2mqtt/camera-test/bridge.env
+EnvironmentFile=-/var/lib/matter-camera-test/configuration.env
+EnvironmentFile=-/var/lib/matter-camera-test/port.env
+EnvironmentFile=-/var/lib/matter-camera-test/access.env
+ExecStartPre=+/usr/bin/matter-camera-test prepare
+ExecStart=/usr/bin/node /opt/matter2mqtt/camera-test/server.cjs
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

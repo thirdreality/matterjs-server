@@ -1,0 +1,145 @@
+* {
+    box-sizing: border-box;
+}
+body {
+    margin: 0;
+    background: #10151e;
+    color: #ebf1fa;
+    font:
+        15px/1.55 system-ui,
+        sans-serif;
+}
+main {
+    max-width: 1180px;
+    margin: auto;
+    padding: 4vw;
+}
+header,
+.row,
+form {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+header {
+    justify-content: space-between;
+    border-bottom: 1px solid #334153;
+    padding-bottom: 18px;
+}
+header strong,
+#state,
+a {
+    color: #65e1c4;
+}
+h1 {
+    font-size: 28px;
+}
+button,
+select,
+input {
+    font: inherit;
+    color: inherit;
+    background: #243143;
+    padding: 9px 14px;
+    border: 1px solid #39495f;
+    border-radius: 8px;
+    max-width: 100%;
+}
+button,
+summary {
+    cursor: pointer;
+}
+button:hover {
+    border-color: #65e1c4;
+}
+button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+.primary,
+form button {
+    background: #65e1c4;
+    color: #082821;
+    font-weight: 650;
+}
+#camera {
+    flex: 1;
+    min-width: 180px;
+}
+.grid {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    gap: 18px;
+    margin-top: 20px;
+}
+article,
+aside {
+    background: #192230;
+    border: 1px solid #2b3849;
+    padding: 16px;
+    border-radius: 14px;
+    min-width: 0;
+}
+.screen {
+    position: relative;
+    background: #070a10;
+    border-radius: 8px;
+    overflow: hidden;
+    margin-bottom: 16px;
+}
+video {
+    width: 100%;
+    aspect-ratio: 16/9;
+    display: block;
+    object-fit: contain;
+}
+#hint {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: #152134df;
+    border-radius: 6px;
+    padding: 4px 10px;
+    pointer-events: none;
+}
+pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 410px;
+    overflow: auto;
+    font: 13px/1.7 monospace;
+    color: #c2d4ee;
+}
+img {
+    display: block;
+    max-width: 100%;
+    max-height: 360px;
+    border-radius: 8px;
+}
+#route,
+footer,
+summary {
+    color: #9aacbf;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+details,
+footer {
+    margin-top: 20px;
+}
+#error {
+    color: #ffad94;
+}
+@media (max-width: 780px) {
+    .grid {
+        grid-template-columns: 100%;
+    }
+    #log {
+        max-height: 230px;
+    }
+}
+
+[hidden] {
+    display: none !important;
+}

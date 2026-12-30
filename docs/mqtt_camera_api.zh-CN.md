@@ -1,4 +1,6 @@
-# Matter 摄像头 MQTT 接口草案
+# Matter 摄像头 MQTT 接口
+
+在 Hub 上使用[独立摄像头测试页](../utils/mqtt-camera/README.md)可从局域网浏览器选择摄像头、查询能力、抓拍和播放直播。默认端口为 `5590`，由测试服务在本机连接 MQTT，浏览器无需直连 broker。
 
 **状态：已实现。** 五条指令（`get_capabilities`、`snapshot`、`start_stream`、`provide_ice_candidates`、`stop_stream`）均已接入 MQTT bridge（`packages/mqtt-bridge/src/CameraBridge.ts`），请求 topic 为 `<prefix>/bridge/request/camera/<client>/<action>`，响应 topic 为 `<prefix>/bridge/response/camera/<client>/<action>`，事件 topic 为 `<prefix>/bridge/event/camera/<client>`。页面级会话归属、离线清理和 `start_stream` 重复请求去重均已实现。相机响应默认上限为 4 MiB（可通过 `cameraMaxResponseBytes` 配置），超限时返回小型错误响应。
 

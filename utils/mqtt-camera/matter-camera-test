@@ -1,0 +1,104 @@
+#!/usr/bin/node
+// Root entry point for the CLI and systemd's per-start initialization.
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const { execFileSync } = require("node:child_process");
+const { networkInterfaces } = require("node:os");
+const dir = "/var/lib/matter-camera-test";
+const unit = "matter-camera-test.service";
+const systemctl = action => execFileSync("systemctl", [action, unit], { stdio: "inherit" });
+function running() {
+    return (
+        execFileSync("systemctl", ["show", "-p", "ActiveState", "--value", unit], { encoding: "utf8" }).trim() ===
+        "active"
+    );
+}
+function read(file, pattern) {
+    let text;
+    try {
+        text = fs.readFileSync(`${dir}/${file}`, "utf8").trim();
+    } catch (e) {
+        if (e.code === "ENOENT") return;
+        throw e;
+    }
+    const match = text.match(pattern);
+    if (!match) throw Error(`Invalid ${dir}/${file}`);
+    return match[1];
+}
+function write(file, text) {
+    const tmp = `${dir}/.${file}.${randomBytes(8).toString("hex")}`;
+    fs.writeFileSync(tmp, text + "\n", { mode: 0o600, flag: "wx", flush: true });
+    fs.renameSync(tmp, `${dir}/${file}`);
+}
+const code = () => read("access.env", /^ACCESS_CODE=([a-f0-9]{24})$/);
+const rotate = () => write("access.env", "ACCESS_CODE=" + randomBytes(12).toString("hex"));
+function address() {
+    const file = `${dir}/configuration.env`;
+    const config = fs.existsSync(file) ? require("node:util").parseEnv(fs.readFileSync(file, "utf8")) : {};
+    const port = read("port.env", /^PORT=(\d+)$/) || config.PORT || "5590";
+    if (config.HOST && config.HOST !== "0.0.0.0") {
+        const host = config.HOST.includes(":") ? `[${config.HOST}]` : config.HOST;
+        console.log(`URL: http://${host}:${port}/`);
+        return;
+    }
+    const addresses = Object.values(networkInterfaces())
+        .flat()
+        .filter(i => !i.internal && i.family === "IPv4");
+    for (const ip of addresses.length ? addresses : [{ address: "127.0.0.1" }])
+        console.log(`URL: http://${ip.address}:${port}/`);
+}
+function showCode() {
+    const value = code();
+    if (!value) throw Error("No access code yet. Run matter-camera-test start first.");
+    console.log("Access Code:", value);
+}
+function main(action, arg) {
+    if (process.getuid() !== 0) throw Error("Run as root");
+    if (["prepare", "port", "reset-code"].includes(action)) {
+        fs.mkdirSync(dir, { mode: 0o700, recursive: true });
+        const stat = fs.statSync(dir);
+        if (stat.uid !== 0 || stat.mode & 0o077) throw Error(`Expected root-only directory: ${dir}`);
+    }
+    switch (action) {
+        case "prepare":
+            if (!code()) rotate();
+            return;
+        case "start":
+            systemctl("start");
+            address();
+            showCode();
+            return;
+        case "stop":
+            systemctl("stop");
+            return;
+        case "status":
+            console.log("Service:", running() ? "active" : "inactive");
+            address();
+            return;
+        case "code":
+            showCode();
+            return;
+        case "reset-code":
+            if (!fs.existsSync(`${dir}/access.env`)) throw Error("Start the service first");
+            rotate();
+            systemctl("try-restart");
+            showCode();
+            return;
+        case "port":
+            if (!/^[1-9]\d{3,4}$/.test(arg) || Number(arg) < 1024 || Number(arg) > 65535)
+                throw Error("Port must be 1024–65535");
+            write("port.env", "PORT=" + arg);
+            systemctl("try-restart");
+            address();
+            return;
+        default:
+            console.log("Usage: matter-camera-test start|stop|status|code|reset-code|port <1024-65535>");
+            if (action && action !== "--help") process.exitCode = 1;
+    }
+}
+try {
+    main(process.argv[2], process.argv[3]);
+} catch (e) {
+    console.error(e.message);
+    process.exitCode = 1;
+}
