@@ -1,65 +1,65 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width,initial-scale=1" />
-        <title>Matter 摄像头测试</title>
+        <title>Matter Camera Test</title>
         <link rel="stylesheet" href="/style.css" />
         <script defer src="/app.js"></script>
     </head>
     <body>
         <main>
-            <header><strong>◉　Matter Camera</strong><span id="state">未连接</span></header>
-            <h1>摄像头测试</h1>
+            <header><strong>◉ Matter Camera</strong><span id="state">Disconnected</span></header>
+            <h1>Camera test</h1>
             <form id="login">
                 <input
                     id="code"
                     type="password"
-                    placeholder="测试服务访问码"
-                    aria-label="访问码"
+                    placeholder="Test service access code"
+                    aria-label="Access code"
                     autocomplete="current-password"
                     required
-                /><button>连接 MQTT</button>
+                /><button>Connect MQTT</button>
             </form>
             <section id="panel" hidden>
                 <div class="row">
-                    <select id="camera" aria-label="摄像头"></select
-                    ><button id="refresh">刷新列表</button
-                    ><select id="quality" aria-label="直播分辨率上限">
-                        <option value="auto">直播 · 自动</option>
+                    <select id="camera" aria-label="Camera"></select
+                    ><button id="refresh">Refresh list</button
+                    ><select id="quality" aria-label="Live resolution limit">
+                        <option value="auto">Live · Auto</option>
                         <option value="640x480">640 × 480</option>
                         <option value="1280x720">1280 × 720</option>
                         <option value="1920x1080">1920 × 1080</option></select
-                    ><button id="disconnect">断开</button>
+                    ><button id="disconnect">Disconnect</button>
                 </div>
                 <div class="grid">
                     <article>
                         <div class="screen">
                             <video id="video" playsinline autoplay muted controls></video
-                            ><span id="hint">等待播放</span>
+                            ><span id="hint">Waiting for playback</span>
                         </div>
                         <div class="row">
-                            <button id="start" class="primary">▶ 开始直播</button><button id="stop">停止</button
-                            ><button id="snap">抓拍 JPEG</button><button id="cap">查询能力</button>
+                            <button id="start" class="primary">▶ Start live view</button><button id="stop">Stop</button
+                            ><button id="snap">Capture JPEG</button><button id="cap">Capabilities</button>
                         </div>
                         <p id="info"></p>
                         <a id="photo" download="camera.jpg" hidden
-                            ><img id="image" alt="抓拍" /><span id="size"></span> · 下载 JPEG</a
+                            ><img id="image" alt="Snapshot" /><span id="size"></span> · Download JPEG</a
                         >
                         <details>
-                            <summary>摄像头能力 JSON</summary>
+                            <summary>Camera capabilities JSON</summary>
                             <pre id="json"></pre>
                         </details>
                     </article>
                     <aside>
-                        <strong>信令记录</strong>
+                        <strong>Signalling log</strong>
                         <p id="route"></p>
                         <pre id="log" aria-live="polite"></pre>
                     </aside>
                 </div>
             </section>
             <p id="error" role="alert"></p>
-            <footer>MQTT 信令　/　WebRTC 音视频　·　仅用于可信局域网</footer>
+            <footer>MQTT signalling / WebRTC media · Trusted local network only</footer>
         </main>
     </body>
 </html>

@@ -37,7 +37,7 @@ function list(cameras) {
     select.replaceChildren();
     for (const { name, node_id, endpoint_id, available } of cameras) {
         const option = new Option(
-            `${name} · ${node_id} / ${endpoint_id}${available ? "" : " · 离线"}`,
+            `${name} · ${node_id} / ${endpoint_id}${available ? "" : " · offline"}`,
             JSON.stringify({ node_id, endpoint_id }),
         );
         option.disabled = !available;
@@ -46,18 +46,18 @@ function list(cameras) {
     const selected =
         [...select.options].find(o => !o.disabled && o.value === prev) || [...select.options].find(o => !o.disabled);
     if (selected) select.value = selected.value;
-    else select.add(new Option("暂无在线摄像头", "", true, true));
+    else select.add(new Option("No online cameras", "", true, true));
     if (select.value !== prev) clearDetails();
     controls();
-    log(`发现 ${cameras.length} 个摄像头端点`);
+    log(`Found ${cameras.length} camera endpoints`);
 }
 function request(action, fields) {
     const transaction = "t" + ++sequence;
     return new Promise((resolve, reject) => {
-        if (socket?.readyState !== WebSocket.OPEN) return reject(Error("连接已断开"));
+        if (socket?.readyState !== WebSocket.OPEN) return reject(Error("Connection closed"));
         const timer = setTimeout(() => {
             pending.delete(transaction);
-            reject(Error(action + " 超时"));
+            reject(Error(action + " timed out"));
         }, 45000);
         pending.set(transaction, { resolve, reject, timer, action });
         log(`↑ ${action} · ${transaction}`);
@@ -69,10 +69,10 @@ function receive({ ready, id, prefix, cameras, error, action, message }) {
     if (ready) {
         $("login").hidden = true;
         $("panel").hidden = false;
-        $("state").textContent = "● MQTT 在线";
+        $("state").textContent = "● MQTT online";
         $("route").textContent = `${prefix}/bridge · ${id}`;
         controls();
-        log("已订阅响应和事件");
+        log("Subscribed to responses and events");
         return;
     }
     if (cameras) return list(cameras);
@@ -83,13 +83,13 @@ function receive({ ready, id, prefix, cameras, error, action, message }) {
     clearTimeout(item.timer);
     log(`↓ ${action} · ${message.transaction} · ${message.status}`);
     if (message.status === "ok") item.resolve(message.data);
-    else item.reject(Error(message.error || action + " 失败"));
+    else item.reject(Error(message.error || action + " failed"));
 }
 $("login").onsubmit = e => {
     e.preventDefault();
     if (socket) return;
     $("error").textContent = "";
-    $("state").textContent = "连接中…";
+    $("state").textContent = "Connecting…";
     socket = new WebSocket(`ws://${location.host}/camera`);
     socket.onopen = () => {
         socket.send(JSON.stringify({ code: $("code").value }));
@@ -103,13 +103,13 @@ $("login").onsubmit = e => {
         $("camera").replaceChildren();
         for (const item of pending.values()) {
             clearTimeout(item.timer);
-            item.reject(Error("连接已断开"));
+            item.reject(Error("Connection closed"));
         }
         pending.clear();
         $("login").hidden = false;
         $("panel").hidden = true;
-        $("state").textContent = "未连接";
-        if (e.code !== 1000) fail(e.code === 1008 ? "请检查访问码" : e.reason || "服务连接中断");
+        $("state").textContent = "Disconnected";
+        if (e.code !== 1000) fail(e.code === 1008 ? "Check the access code" : e.reason || "Service connection lost");
     };
 };
 $("disconnect").onclick = () => socket.close(1000);
@@ -134,10 +134,10 @@ $("snap").onclick = async () => {
         const img = $("image");
         img.onload = () => {
             $("size").textContent =
-                `JPEG ${img.naturalWidth} × ${img.naturalHeight} · 设备报告 ${data.resolution.width} × ${data.resolution.height}`;
+                `JPEG ${img.naturalWidth} × ${img.naturalHeight} · device reported ${data.resolution.width} × ${data.resolution.height}`;
             $("photo").hidden = false;
         };
-        img.onerror = () => fail("图片解码失败");
+        img.onerror = () => fail("JPEG decode failed");
         $("photo").href = img.src = "data:image/jpeg;base64," + data.data;
     } catch (e) {
         fail(e.message);
@@ -149,7 +149,7 @@ function release() {
     clearTimeout(old?.timeout);
     old?.pc.close();
     video.srcObject = null;
-    $("hint").textContent = "等待播放";
+    $("hint").textContent = "Waiting for playback";
     controls();
 }
 async function stop() {
@@ -177,7 +177,7 @@ function eventReceived({ event, data }) {
     const s = active;
     if (!s || data.client_session_key !== s.ref.client_session_key) return;
     if (event === "camera_session_ended" || data.event_type === "end") {
-        log("会话已结束 " + (data.cause || ""));
+        log("Session ended " + (data.cause || ""));
         release();
         return;
     }
@@ -186,7 +186,7 @@ function eventReceived({ event, data }) {
             if (active !== s) return;
             if (data.event_type === "answer") {
                 await s.pc.setRemoteDescription({ type: "answer", sdp: data.data.sdp });
-                log("已应用 Answer");
+                log("Applied remote answer");
             } else if (data.event_type === "ice_candidates") s.remote.push(...(data.data?.ice_candidates || []));
             if (s.pc.remoteDescription) while (s.remote.length) await s.pc.addIceCandidate(s.remote.shift());
         })
@@ -216,8 +216,11 @@ async function start() {
         queue: Promise.resolve(),
     });
     controls();
-    $("hint").textContent = "正在开流…";
-    s.timeout = setTimeout(() => abort(s, Error("等待视频首帧超时，请检查浏览器与摄像头之间的网络")), 60000);
+    $("hint").textContent = "Starting stream…";
+    s.timeout = setTimeout(
+        () => abort(s, Error("First video frame timed out; check the browser-camera network")),
+        60000,
+    );
     try {
         const stream = (video.srcObject = new MediaStream());
         pc.ontrack = e => {
@@ -226,7 +229,7 @@ async function start() {
         pc.onconnectionstatechange = () => {
             if (active === s) {
                 log("WebRTC " + pc.connectionState);
-                if (pc.connectionState === "failed") abort(s, Error("WebRTC 连接失败"));
+                if (pc.connectionState === "failed") abort(s, Error("WebRTC connection failed"));
             }
         };
         pc.onicecandidate = ({ candidate: c }) => {
@@ -237,8 +240,8 @@ async function start() {
         const frame = () => {
             if (active !== s) return;
             clearTimeout(s.timeout);
-            $("hint").textContent = `直播 · ${video.videoWidth} × ${video.videoHeight}`;
-            log("视频首帧已显示");
+            $("hint").textContent = `Live · ${video.videoWidth} × ${video.videoHeight}`;
+            log("First video frame shown");
         };
         if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(frame);
         else video.onplaying = frame;
@@ -257,7 +260,7 @@ async function start() {
         s.sent = true;
         void sendIce(s);
         const data = await result;
-        if (active === s) log(`开流成功 · 会话 ${data.webrtc_session_id}`);
+        if (active === s) log(`Stream started · session ${data.webrtc_session_id}`);
     } catch (e) {
         abort(s, e);
     }

@@ -71,14 +71,14 @@ function discover() {
                 }
                 resolve(cameras);
             } catch {
-                reject(Error("设备列表读取失败"));
+                reject(Error("Failed to read the device list"));
             }
             ws.close();
         });
-        ws.on("error", () => reject(Error("无法连接 Matter Server")));
+        ws.on("error", () => reject(Error("Cannot reach Matter Server")));
         ws.on("close", () => {
             clearTimeout(timer);
-            reject(Error("设备列表请求中断"));
+            reject(Error("Device list request interrupted"));
         });
     });
 }
@@ -130,7 +130,7 @@ sockets.on("connection", ws => {
             try {
                 send({ action: topic === event ? "event" : topic.slice(response.length), message: JSON.parse(data) });
             } catch {
-                send({ error: "MQTT 响应格式错误" });
+                send({ error: "Malformed MQTT response" });
             }
         });
     }
@@ -152,10 +152,10 @@ sockets.on("connection", ws => {
                 !actions.has(action) ||
                 !cameras.some(c => c.node_id === payload.node_id && c.endpoint_id === payload.endpoint_id)
             )
-                return send({ error: "请选择列表中的摄像头" });
+                return send({ error: "Select a camera from the list" });
             client.publish(`${root}/request/camera/${id}/${action}`, JSON.stringify(payload), { retain: false });
         } catch {
-            send({ error: "请求格式错误" });
+            send({ error: "Malformed request" });
         }
     });
     ws.on("pong", () => (ws.alive = true));
